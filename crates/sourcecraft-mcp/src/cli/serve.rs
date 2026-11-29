@@ -678,12 +678,12 @@ mod tests {
         // Каталоги профиля попадают в политику файлов сервера.
         let (_cfg, repo, store) = fixture(saved);
         let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
-        assert!(
-            setup
-                .files
-                .describe_roots()
-                .contains(&root.display().to_string())
-        );
+        // На Windows `canonicalize` даёт verbatim-путь (`\\?\C:\…`), а в описании
+        // корней он показывается без префикса.
+        let shown = root.display().to_string();
+        let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
+        let roots = setup.files.describe_roots();
+        assert!(roots.contains(shown), "{roots}");
     }
 
     #[test]
