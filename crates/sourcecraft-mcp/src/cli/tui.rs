@@ -2,28 +2,35 @@
 //! одобрение на macOS, регистрации в Claude Code и Codex, проверка токена в SourceCraft и
 //! инструменты с вызовом.
 //!
-//! Здесь только сервисная часть ([`SourceCraftAdapter`]): чтение и запись `profiles.toml`,
-//! состояние токена (без самого токена), проверка токена и ролей пользователя запросами к API,
-//! сборка сервера и повторная регистрация без флагов доступа. Сервер для инструментов
-//! собирается так же, как stdio-`serve` без флагов: права профиля, урезанные до одобренных.
+//! Настройки сервера через stdio меняются только здесь. В этом модуле — сервисная часть
+//! ([`SourceCraftAdapter`]): чтение и запись `profiles.toml`, проверка настроек как при
+//! запуске ([`check_config`]), состояние токена (без самого токена), проверка токена и ролей
+//! пользователя запросами к API, сборка сервера и повторная регистрация. Сервер собирается
+//! так же, как `serve` через stdio ([`Setup`]): действуют только одобренные права, в том
+//! числе адрес API; наборы — [`ProfileConfig::console_toolsets`].
 
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use clap::Args;
-use mcp_kit::ProfileAccess;
 use mcp_kit::approval;
 use mcp_kit::call::Session;
 use mcp_kit::registrations::{self, Registration, ServerIdentity};
+use mcp_kit::removed;
+use mcp_kit::settings::{GrantKind, GrantSpec, ProfileConfig, SettingsSpec, ToolsetChoice};
 use mcp_kit::tui::{self, Field, ProfileView, ServiceAdapter};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
+use sourcecraft_api::DEFAULT_BASE_URL;
 use sourcecraft_api::auth::{KeyringStore, TokenStore};
+use sourcecraft_mcp_core::available_toolsets;
 
-use crate::cli::serve::{ServeArgs, Setup};
-use crate::clients::claude::{self, SystemRunner};
-use crate::clients::{EXE_STEM, SERVER_NAME, Scope, ServerSpec, codex};
-use crate::profiles::{DEFAULT_PROFILE, ProfileRepo, ProfileSettings};
+use crate::cli::serve::{Caller, Setup, check_config};
+use crate::clients::claude::{self, CommandRunner, SystemRunner};
+use crate::clients::{EXE_STEM, Scope, ServerSpec, codex};
+use crate::profiles::{
+    BASE_URL, DEFAULT_PROFILE, KEYCHAIN_SOURCE, ProfileRepo, ProfileSettings, SECRET_VALUES,
+};
 use crate::ui::CaptureUi;
 
 /// Переменная окружения с профилем для [`ServerIdentity`]. `serve` профиль из окружения не
@@ -34,17 +41,26 @@ const SERVE_PROFILE_ENV: &str = "";
 const MAX_ROLE_ORGS: usize = 5;
 
 const UI_HELP: &str = "\
-Shows the profiles in profiles.toml with their settings and the state of the token (never \
-the token), the access of each profile and whether it is approved, where the server is \
-registered in Claude Code and Codex and whether those registrations agree with the profile, \
-who the token signs in as and the user's roles in organizations, and the tools the profile \
-gives the agent.
+Tabs of the selected profile:
+  1 Profile   the state of the token (never the token), the access and whether it is approved
+  2 Settings  access, directories for local files, showing secret values, keychain sources,
+              the API address, toolsets, custom tools files, request timeout, response limit
+              and logs of the server
+  3 Clients   where the server is registered in Claude Code and Codex, and what is wrong there
+  4 Account   who the token signs in as and the user's roles in organizations
+  5 Tools     the tools the profile gives the agent; with toolsets on demand, the tools of
+              every toolset
 
-The access (read, write or destructive, and the extra directories for local files) is changed \
-here: r, w and d set the level, a adds a directory, x removes one, s saves. On macOS, saving \
-more access than was approved asks for Touch ID or the macOS password; access that is not \
-approved does not take effect. f registers the selected entry again without access flags. \
-Press ? for the keys.";
+Settings: the right arrow moves to the rows, Enter or Space changes a row, x removes or resets \
+it, r, w and d set the access level, a adds a directory, t adds a custom tools file, * turns on \
+all toolsets and 0 the default ones, u undoes the changes, s saves them. The settings take \
+effect after the MCP client restarts. On macOS, saving more access than was approved (the \
+level, the directories, secret values, keychain sources or the API address) asks for Touch ID \
+or the macOS password; access that is not approved does not take effect.
+
+Clients: f registers the selected entry again as `sourcecraft-mcp serve --profile <profile>`.
+
+The HTTP server is not shown here: its settings are in the file of `serve --http-config`.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = UI_HELP)]
@@ -72,25 +88,29 @@ pub struct SourceCraftAdapter<'a> {
 }
 
 impl SourceCraftAdapter<'_> {
-    /// Сервер с правами профиля без флагов (как stdio-`serve` без флагов), со всеми наборами и
-    /// без наборов по запросу.
-    fn setup(&self, profile: &str) -> anyhow::Result<Setup> {
+    fn settings_of(&self, profile: &str) -> Result<ProfileSettings, String> {
+        self.repo
+            .settings(profile)
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    /// Сервер профиля, как у `serve`, с наборами для консоли.
+    fn setup(&self, profile: &str) -> Result<Setup, String> {
+        let settings = self.settings_of(profile)?;
         let approvals = approval::platform_store(EXE_STEM);
-        let mut setup = Setup::load(
-            &ServeArgs::for_profile(profile),
+        Setup::load(
+            profile,
+            &settings,
+            Caller::Console,
             self.tokens,
             &self.repo,
             approvals.as_deref(),
-        )?;
-        setup.options.toolsets = None;
-        setup.options.dynamic_toolsets = false;
-        Ok(setup)
+        )
+        .map_err(|err| format!("{err:#}"))
     }
 
     async fn session(&self, profile: &str) -> Result<Session, String> {
-        let setup = self.setup(profile).map_err(|err| format!("{err:#}"))?;
-        let server = setup.server().map_err(|err| format!("{err:#}"))?;
-        Session::start(server).await.map_err(|err| err.to_string())
+        start(self.setup(profile)?).await
     }
 
     fn profile_fields(&self, name: &str, settings: &ProfileSettings) -> Vec<Field> {
@@ -99,30 +119,19 @@ impl SourceCraftAdapter<'_> {
             Ok(false) => format!("missing: run `{EXE_STEM} auth login --profile {name}`"),
             Err(err) => format!("cannot check the keychain: {err}"),
         };
-        let toolsets = if settings.toolsets.is_empty() {
-            "all".to_owned()
-        } else {
-            settings.toolsets.join(",")
-        };
-        let on_off = |value: bool| if value { "on" } else { "off" };
         vec![
             Field::new("Token", token),
-            Field::new("Toolsets", toolsets),
-            Field::new("Dynamic toolsets", on_off(settings.dynamic_toolsets)),
-            Field::new(
-                "Secret values",
-                if settings.allow_secret_values {
-                    "shown when a call asks for them"
-                } else {
-                    "always hidden"
-                },
-            ),
             Field::new(
                 "Connected to",
                 settings.client.clone().unwrap_or_else(|| "-".into()),
             ),
         ]
     }
+}
+
+async fn start(setup: Setup) -> Result<Session, String> {
+    let server = setup.server().map_err(|err| format!("{err:#}"))?;
+    Session::start(server).await.map_err(|err| err.to_string())
 }
 
 impl ServiceAdapter for SourceCraftAdapter<'_> {
@@ -148,28 +157,65 @@ impl ServiceAdapter for SourceCraftAdapter<'_> {
             .iter()
             .map(|(name, settings)| ProfileView {
                 name: name.clone(),
-                access: settings.access(),
+                config: settings.config(),
                 fields: self.profile_fields(name, settings),
             })
             .collect())
     }
 
-    fn save_access(&self, profile: &str, access: &ProfileAccess) -> Result<(), String> {
-        let mut settings = self
-            .repo
-            .get(profile)
-            .map_err(|err| format!("{err:#}"))?
-            .unwrap_or_default();
-        settings.set_access(access);
+    fn settings(&self) -> SettingsSpec {
+        let switch = |key, label| GrantSpec {
+            key,
+            label,
+            default: "off",
+            kind: GrantKind::Switch,
+        };
+        SettingsSpec {
+            toolsets: available_toolsets()
+                .into_iter()
+                .map(|toolset| ToolsetChoice {
+                    slug: toolset.slug,
+                    description: format!("{} ({} tools)", toolset.tag, toolset.operations),
+                    // Без выбора включены все наборы.
+                    default: true,
+                })
+                .collect(),
+            dynamic_toolsets: true,
+            grants: vec![
+                switch(SECRET_VALUES, "Secret values"),
+                switch(KEYCHAIN_SOURCE, "Keychain source"),
+                GrantSpec {
+                    key: BASE_URL,
+                    label: "Base URL",
+                    default: DEFAULT_BASE_URL,
+                    kind: GrantKind::Text,
+                },
+            ],
+        }
+    }
+
+    fn check_config(&self, config: &ProfileConfig) -> Result<(), String> {
+        check_config(config, &self.repo)
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    fn save_config(&self, profile: &str, config: &ProfileConfig) -> Result<(), String> {
+        let mut settings = self.settings_of(profile)?;
+        settings.set_config(config);
         self.repo
             .upsert(profile, settings)
             .map_err(|err| format!("{err:#}"))
     }
 
     async fn check_account(&self, profile: &str) -> Result<Vec<Field>, String> {
-        let session = self.session(profile).await?;
-        let fields = account_fields(&session, profile).await;
+        let setup = self.setup(profile)?;
+        // Неодобренный адрес не действует: видно, куда на самом деле ушёл токен.
+        let api = Field::new("API", setup.config.base_url.to_string());
+        let session = start(setup).await?;
+        let mut fields = account_fields(&session, profile).await;
         session.close().await;
+        fields.insert(0, api);
         Ok(fields)
     }
 
@@ -201,6 +247,7 @@ impl ServiceAdapter for SourceCraftAdapter<'_> {
             &self.exe,
             self.codex_home.as_deref(),
             std::env::current_dir().ok().as_deref(),
+            &mut SystemRunner,
         )
     }
 }
@@ -360,47 +407,58 @@ fn object(value: Value) -> JsonObject {
     }
 }
 
-/// Регистрирует запись заново: те же аргументы без флагов доступа и с текущим путём к
-/// бинарнику. `connect` пишет только запись `sourcecraft`; запись проекта (Claude Code) — только
-/// из каталога проекта.
+/// Регистрирует запись заново: `serve --profile <профиль>` и путь к текущему бинарнику; имя,
+/// область и окружение остаются. Если так записать нельзя, ошибка говорит, что сделать
+/// руками. Удалённые флаги записи перечисляются: в профиле этих настроек могло не быть.
 fn reregister(
     registration: &Registration,
     exe: &Path,
     codex_home: Option<&Path>,
     cwd: Option<&Path>,
+    runner: &mut dyn CommandRunner,
 ) -> Result<String, String> {
-    let serve = &registration.serve;
-    if serve.subcommand.as_deref() != Some("serve") || serve.http {
+    let name = &registration.name;
+    if !registration.is_stdio_serve() {
         return Err(format!(
-            "`{}` is not a stdio `serve` command; edit it in the client config",
-            registration.name
+            "`{name}` does not run `{EXE_STEM} serve` over stdio; change it by hand"
         ));
     }
-    if registration.name != SERVER_NAME {
-        return Err(format!(
-            "`{}` is not the `{SERVER_NAME}` entry that `{EXE_STEM} connect` writes; remove the \
-             access flags from it in the client config, or run `{EXE_STEM} connect` with \
-             `--profile {}`",
-            registration.name, serve.profile
-        ));
-    }
-    let spec = ServerSpec::without_access_flags(exe, &registration.args)
+    // Аргументы новой записи — [`Registration::repaired_args`].
+    let spec = ServerSpec::new(name, exe, &registration.serve.profile)
         .map_err(|err| format!("{err:#}"))?;
+    let removed = if registration.serve.removed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". Removed options: {}. Check them on tab 2 (Settings): the profile may not have \
+             these settings",
+            removed::describe(&registration.serve.removed)
+        )
+    };
+    let by_hand = |reason: &str| {
+        format!(
+            "`{name}` {reason}; change its command there by hand to `{}`{removed}",
+            spec.display()
+        )
+    };
+
     let mut ui = CaptureUi::default();
     let done = match registration.client {
         registrations::Client::ClaudeCode => {
             let scope = match &registration.scope {
                 registrations::Scope::User => Scope::User,
                 registrations::Scope::Project(dir) if Some(dir.as_path()) == cwd => Scope::Project,
-                other => {
-                    return Err(format!(
-                        "`{}` is registered for {other}; run `{EXE_STEM} connect claude-code \
-                         --scope project --profile {}` in that project",
-                        registration.name, serve.profile
-                    ));
-                }
+                other => return Err(by_hand(&format!("is registered for {other}"))),
             };
-            claude::register(&mut SystemRunner, &mut ui, scope, &spec, true)
+            // `claude mcp` заменяет запись целиком, а значения переменных программа не читает
+            // и в аргументы не передаёт.
+            if !registration.env_names.is_empty() {
+                return Err(by_hand(&format!(
+                    "has environment variables ({}) that a new registration would lose",
+                    registration.env_names.join(", ")
+                )));
+            }
+            claude::register(runner, &mut ui, scope, &spec, true)
         }
         registrations::Client::Codex => {
             let home = codex_home.ok_or("cannot determine $CODEX_HOME")?;
@@ -416,14 +474,16 @@ fn reregister(
             .unwrap_or_else(|| "not changed".into()));
     }
     Ok(format!(
-        "{} now runs `{}`; restart the client to pick it up",
+        "{} now runs `{}` as `{name}`; restart the client to pick it up{removed}",
         registration.client.display_name(),
-        spec.display()
+        spec.display(),
     ))
 }
 
 #[cfg(test)]
 mod tests {
+    use mcp_kit::settings::Limits;
+    use mcp_kit::{AccessLevel, ProfileAccess};
     use sourcecraft_api::ApiToken;
     use sourcecraft_api::auth::MemoryStore;
     use sourcecraft_mcp_core::JqRunner;
@@ -431,7 +491,8 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::clients::TEST_EXE;
+    use crate::clients::claude::testing::FakeRunner;
+    use crate::clients::{SERVER_NAME, TEST_EXE};
 
     fn adapter<'a>(dir: &Path, tokens: &'a MemoryStore) -> SourceCraftAdapter<'a> {
         SourceCraftAdapter {
@@ -443,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn shows_profiles_without_the_token_and_saves_access() {
+    fn shows_profiles_without_the_token_and_saves_settings() {
         let dir = tempfile::tempdir().unwrap();
         let tokens = MemoryStore::new();
         tokens.set("work", &ApiToken::new("secret-token")).unwrap();
@@ -468,27 +529,108 @@ mod tests {
         let profiles = adapter.load_profiles().unwrap();
         assert_eq!(profiles.len(), 2);
         let work = profiles.iter().find(|p| p.name == "work").unwrap();
-        assert_eq!(work.access.level, mcp_kit::AccessLevel::Write);
+        assert_eq!(work.config.access.level, AccessLevel::Write);
+        assert_eq!(work.config.toolsets, ["issues"]);
         let text = format!("{:?}", work.fields);
         assert!(text.contains("stored in the system keychain"), "{text}");
-        assert!(text.contains("issues"), "{text}");
+        assert!(text.contains("codex"), "{text}");
         assert!(!text.contains("secret-token"), "{text}");
         let empty = profiles.iter().find(|p| p.name == "empty").unwrap();
         assert!(format!("{:?}", empty.fields).contains("auth login --profile empty"));
 
-        let root = dir.path().join("files");
-        adapter
-            .save_access(
-                "work",
-                &ProfileAccess::new(mcp_kit::AccessLevel::Destructive, vec![root.clone()]),
-            )
-            .unwrap();
+        let config = ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Destructive, vec![dir.path().join("files")])
+                .with_switch(SECRET_VALUES, true)
+                .with_switch(KEYCHAIN_SOURCE, true)
+                .with_text(BASE_URL, Some("https://sc.example.com")),
+            toolsets: vec!["repository".into()],
+            dynamic_toolsets: true,
+            tools_file: vec![dir.path().join("team.toml")],
+            limits: Limits {
+                timeout: Some(5),
+                max_response_bytes: Some(1000),
+                log_level: Some("debug".into()),
+            },
+        };
+        adapter.save_config("work", &config).unwrap();
         let saved = adapter.repo.get("work").unwrap().unwrap();
-        assert!(saved.allow_destructive);
-        assert_eq!(saved.allow_path, vec![root]);
-        // Остальные настройки профиля не тронуты.
+        assert_eq!(saved.config(), config);
         assert_eq!(saved.client.as_deref(), Some("codex"));
-        assert_eq!(saved.toolsets, ["issues"]);
+    }
+
+    /// Проверка до сохранения та же, что при запуске, и не требует ни профиля, ни токена.
+    #[test]
+    fn settings_are_checked_like_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let tokens = MemoryStore::new();
+        let adapter = adapter(&root, &tokens);
+        let config = ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Write, vec![root.clone()])
+                .with_text(BASE_URL, Some("https://sc.example.com")),
+            toolsets: vec!["all".into()],
+            ..ProfileConfig::default()
+        };
+        adapter.check_config(&config).unwrap();
+
+        let access =
+            |url| ProfileAccess::new(AccessLevel::Read, vec![]).with_text(BASE_URL, Some(url));
+        for (bad, expected) in [
+            (
+                ProfileConfig {
+                    access: access("http://u:hunter2@sc.example.com"),
+                    ..config.clone()
+                },
+                "`base_url`",
+            ),
+            (
+                ProfileConfig {
+                    access: ProfileAccess::new(AccessLevel::Read, vec![root.join("missing")]),
+                    ..config.clone()
+                },
+                "missing",
+            ),
+            (
+                ProfileConfig {
+                    toolsets: vec!["nope".into()],
+                    ..config.clone()
+                },
+                "nope",
+            ),
+            (
+                ProfileConfig {
+                    tools_file: vec![root.join("absent.toml")],
+                    ..config.clone()
+                },
+                "absent.toml",
+            ),
+            (
+                ProfileConfig {
+                    limits: Limits {
+                        log_level: Some("sourcecraft=loud".into()),
+                        ..Limits::default()
+                    },
+                    ..config.clone()
+                },
+                "`log_level`",
+            ),
+        ] {
+            let err = adapter.check_config(&bad).unwrap_err();
+            assert!(err.contains(expected), "{expected}: {err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn settings_offer_every_toolset_and_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = MemoryStore::new();
+        let spec = adapter(dir.path(), &tokens).settings();
+        assert_eq!(spec.toolsets.len(), available_toolsets().len());
+        assert!(spec.toolsets.iter().all(|toolset| toolset.default));
+        assert!(spec.dynamic_toolsets);
+        let keys: Vec<&str> = spec.grants.iter().map(|grant| grant.key).collect();
+        assert_eq!(keys, ["secret_values", "keychain_source", "base_url"]);
     }
 
     /// Сессия с сервером профиля `ci`, который ходит в `api`.
@@ -606,84 +748,170 @@ mod tests {
     }
 
     #[test]
-    fn reregisters_codex_without_access_flags() {
+    fn reregisters_codex_with_the_profile_only() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("codex");
         std::fs::create_dir_all(&home).unwrap();
+        let args = [
+            "serve",
+            "--profile",
+            "work",
+            "--allow-write",
+            "--toolsets",
+            "issues",
+            "--allow-secret-values",
+            "--base-url",
+            "https://sc.example.com",
+        ];
         std::fs::write(
             codex::config_path(&home),
             format!(
-                "[mcp_servers.sourcecraft]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", \"--profile\", \"work\", \"--allow-write\", \"--allow-destructive\", \"--toolsets\", \"issues\", \"--allow-secret-values\"]\n"
+                "[mcp_servers.sc-work]\ncommand = {TEST_EXE:?}\nargs = {args:?}\n\
+                 tool_timeout_sec = 30\n\n[mcp_servers.sc-work.env]\nRUST_LOG = \"info\"\n"
             ),
         )
         .unwrap();
-        let reg = registration(
-            registrations::Client::Codex,
-            registrations::Scope::User,
-            &[
-                "serve",
-                "--profile",
-                "work",
-                "--allow-write",
-                "--allow-destructive",
-                "--toolsets",
-                "issues",
-                "--allow-secret-values",
-            ],
-        );
-        assert!(reg.serve.has_access_flags());
-        let message = reregister(&reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
-        assert!(message.contains("Codex now runs"), "{message}");
-        let config = std::fs::read_to_string(codex::config_path(&home)).unwrap();
-        assert!(!config.contains("--allow-write"), "{config}");
-        assert!(!config.contains("--allow-destructive"), "{config}");
-        assert!(
-            config.contains(
-                r#"args = ["serve", "--profile", "work", "--toolsets", "issues", "--allow-secret-values"]"#
-            ),
-            "{config}"
-        );
-    }
-
-    #[test]
-    fn other_entries_are_explained() {
-        let elsewhere = PathBuf::from(if cfg!(windows) {
-            r"C:\elsewhere"
-        } else {
-            "/elsewhere"
-        });
-        let here = PathBuf::from(if cfg!(windows) { r"C:\here" } else { "/here" });
-        let reg = registration(
-            registrations::Client::ClaudeCode,
-            registrations::Scope::Project(elsewhere),
-            &["serve", "--profile", "work", "--allow-write"],
-        );
-        let err = reregister(&reg, Path::new(TEST_EXE), None, Some(&here)).unwrap_err();
-        assert!(err.contains("--scope project"), "{err}");
-
-        let reg = registration(
-            registrations::Client::ClaudeCode,
-            registrations::Scope::Local(here.clone()),
-            &["serve", "--profile", "work"],
-        );
-        assert!(reregister(&reg, Path::new(TEST_EXE), None, Some(&here)).is_err());
-
         let mut reg = registration(
             registrations::Client::Codex,
             registrations::Scope::User,
-            &["serve", "--profile", "work", "--allow-write"],
+            &args,
         );
-        reg.name = "sourcecraft-work".into();
-        let err = reregister(&reg, Path::new(TEST_EXE), Some(&here), None).unwrap_err();
-        assert!(err.contains("not the `sourcecraft` entry"), "{err}");
+        // Имя записи может быть любым.
+        reg.name = "sc-work".into();
+        reg.env_names = vec!["RUST_LOG".into()];
+        let mut runner = FakeRunner::default();
+        let mut fix = |reg: &Registration| {
+            reregister(reg, Path::new(TEST_EXE), Some(&home), None, &mut runner)
+        };
+        let message = fix(&reg).unwrap();
+        assert!(message.contains("Codex now runs"), "{message}");
+        for option in [
+            "Removed options: `--allow-write`",
+            "`--toolsets issues`",
+            "--allow-secret-values",
+            "--base-url",
+            "tab 2 (Settings)",
+        ] {
+            assert!(message.contains(option), "{option}: {message}");
+        }
+        let text = std::fs::read_to_string(codex::config_path(&home)).unwrap();
+        assert!(
+            text.contains(&format!("args = {:?}\n", reg.repaired_args())),
+            "{text}"
+        );
+        // Остальное в записи осталось.
+        assert!(text.contains("tool_timeout_sec = 30"), "{text}");
+        assert!(text.contains("RUST_LOG = \"info\""), "{text}");
 
         let reg = registration(
             registrations::Client::Codex,
             registrations::Scope::User,
-            &["serve", "--http"],
+            &["serve", "--profile", "work"],
         );
-        let err = reregister(&reg, Path::new(TEST_EXE), Some(&here), None).unwrap_err();
-        assert!(err.contains("not a stdio"), "{err}");
+        let message = fix(&reg).unwrap();
+        assert!(!message.contains("Removed options"), "{message}");
+        assert!(runner.calls.is_empty());
+    }
+
+    #[test]
+    fn reregisters_claude_code_with_the_profile_only() {
+        let here = Path::new(if cfg!(windows) { r"C:\here" } else { "/here" });
+        for (scope, name) in [
+            (registrations::Scope::User, "user"),
+            (registrations::Scope::Project(here.into()), "project"),
+        ] {
+            let reg = registration(
+                registrations::Client::ClaudeCode,
+                scope,
+                &["serve", "--allow-write"],
+            );
+            let mut runner = FakeRunner::default();
+            let message =
+                reregister(&reg, Path::new(TEST_EXE), None, Some(here), &mut runner).unwrap();
+            assert!(message.contains("Claude Code now runs"), "{message}");
+            assert_eq!(
+                runner.calls,
+                [[
+                    "mcp",
+                    "add",
+                    "--scope",
+                    name,
+                    SERVER_NAME,
+                    "--",
+                    TEST_EXE,
+                    "serve",
+                    "--profile",
+                    "default"
+                ]]
+            );
+        }
+    }
+
+    /// Записи, которые программа не меняет: инструкция с новой командой.
+    #[test]
+    fn other_registrations_are_changed_by_hand() {
+        let here = Path::new(if cfg!(windows) { r"C:\here" } else { "/here" });
+        let elsewhere = if cfg!(windows) {
+            r"C:\elsewhere"
+        } else {
+            "/elsewhere"
+        };
+        let claude = |scope| {
+            registration(
+                registrations::Client::ClaudeCode,
+                scope,
+                &["serve", "--profile", "work", "--allow-write"],
+            )
+        };
+        let mut runner = FakeRunner::default();
+        let mut fix = |reg: &Registration| {
+            reregister(reg, Path::new(TEST_EXE), None, Some(here), &mut runner)
+        };
+        let mut with_env = claude(registrations::Scope::User);
+        with_env.env_names = vec!["RUST_LOG".into()];
+        for (reg, reason) in [
+            (
+                claude(registrations::Scope::Project(elsewhere.into())),
+                elsewhere,
+            ),
+            (claude(registrations::Scope::Local(here.into())), "local"),
+            (with_env, "RUST_LOG"),
+        ] {
+            let err = fix(&reg).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert!(err.contains("serve --profile work`"), "{err}");
+            assert!(err.contains("Removed options: `--allow-write`"), "{err}");
+            assert!(err.contains("tab 2 (Settings)"), "{err}");
+        }
+
+        let reg = registration(
+            registrations::Client::Codex,
+            registrations::Scope::User,
+            &["serve", "--http", "--allow-write"],
+        );
+        let err = fix(&reg).unwrap_err();
+        assert!(err.contains("by hand"), "{err}");
+        assert!(runner.calls.is_empty());
+    }
+
+    #[test]
+    fn identity_matches_own_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = MemoryStore::new();
+        let adapter = adapter(dir.path(), &tokens);
+        let found = registrations::codex_toml(
+            &format!(
+                "[mcp_servers.sourcecraft]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", \
+                 \"--allow-write\"]\nenv = {{ SOURCECRAFT_MCP_PROFILE = \"other\" }}\n\n\
+                 [mcp_servers.other]\ncommand = \"/usr/bin/node\"\nargs = []\n"
+            ),
+            &adapter.identity(),
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        // `serve` не берёт профиль из окружения.
+        assert_eq!(found[0].serve.profile, DEFAULT_PROFILE);
+        assert_eq!(found[0].serve.removed, ["--allow-write"]);
     }
 
     #[test]

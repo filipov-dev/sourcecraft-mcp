@@ -529,7 +529,7 @@ mod tests {
         assert!(err.message().contains("`destructive` access"), "{err}");
         assert!(err.message().contains("sourcecraft-mcp ui"), "{err}");
         let remote = check_guards(update, &public, AccessLevel::Write, false).unwrap_err();
-        assert!(remote.message().contains("--allow-destructive"), "{remote}");
+        assert!(remote.message().contains("HTTP config file"), "{remote}");
         assert!(check_guards(update, &public_text, AccessLevel::Write, true).is_err());
         assert!(check_guards(update, &public, AccessLevel::Destructive, true).is_ok());
         assert!(check_guards(update, &private, AccessLevel::Write, true).is_ok());

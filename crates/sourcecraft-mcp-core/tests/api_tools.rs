@@ -175,7 +175,7 @@ async fn api_request_on_read_only_server() {
     assert!(message.contains("no repo"), "{message}");
     assert!(!message.contains(TEST_TOKEN));
 
-    // Запись на сервере только для чтения — отказ с названием флага, без запроса в API.
+    // Запись на сервере только для чтения — отказ с названием уровня, без запроса в API.
     let result = call(
         &client,
         "api_request",

@@ -7,8 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use clap::ValueEnum;
-
-use crate::profiles::ProfileSettings;
+use mcp_kit::registrations::serve_args;
 
 /// Имя бинарника без расширения: по нему `mcp-kit` узнаёт свои регистрации в клиентах и
 /// называет сервис одобренных прав в Keychain (`sourcecraft-mcp.access`).
@@ -23,7 +22,7 @@ pub(crate) const TEST_EXE: &str = if cfg!(windows) {
     "/usr/local/bin/sourcecraft-mcp"
 };
 
-/// Имя сервера в конфигурации MCP-клиентов.
+/// Имя сервера, под которым `connect` регистрирует его в MCP-клиентах.
 pub const SERVER_NAME: &str = "sourcecraft";
 
 /// Поддерживаемые MCP-клиенты.
@@ -70,11 +69,12 @@ impl Scope {
     }
 }
 
-/// Команда запуска сервера, которую получает MCP-клиент. Токена в ней нет: `serve` берёт его
-/// из системного хранилища по профилю. Флагов доступа тоже нет: права — настройка профиля,
-/// флаги `serve` их только сужают.
+/// Запись сервера в MCP-клиенте: имя и команда запуска. Токена и настроек в ней нет: `serve`
+/// берёт их по имени профиля.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerSpec {
+    /// Имя записи в конфигурации клиента.
+    pub name: String,
     pub command: String,
     pub args: Vec<String>,
 }
@@ -82,47 +82,17 @@ pub struct ServerSpec {
 impl ServerSpec {
     /// `exe` — абсолютный путь к бинарнику. Путь не канонизируется: при установке через
     /// Homebrew symlink в `bin/` переживает обновление версии, а путь в `Cellar` — нет.
-    pub fn new(exe: &Path, profile: &str, settings: &ProfileSettings) -> anyhow::Result<Self> {
-        let command = command_string(exe)?;
-
-        let mut args = vec![
-            "serve".to_owned(),
-            "--profile".to_owned(),
-            profile.to_owned(),
-        ];
-        if !settings.toolsets.is_empty() {
-            args.push("--toolsets".to_owned());
-            args.push(settings.toolsets.join(","));
-        }
-        if settings.allow_secret_values {
-            args.push("--allow-secret-values".to_owned());
-        }
-        if settings.dynamic_toolsets {
-            args.push("--dynamic-toolsets".to_owned());
-        }
-        Ok(Self { command, args })
-    }
-
-    /// Та же регистрация без флагов доступа (`--allow-write`, `--allow-destructive`,
-    /// `--allow-path`): остальные аргументы сохраняются как есть. Для повторной регистрации
-    /// из `ui`.
-    pub fn without_access_flags(command: &Path, args: &[String]) -> anyhow::Result<Self> {
-        let command = command_string(command)?;
-        let mut kept = Vec::with_capacity(args.len());
-        let mut iter = args.iter();
-        while let Some(arg) = iter.next() {
-            match arg.as_str() {
-                "--allow-write" | "--allow-destructive" => {}
-                "--allow-path" => {
-                    iter.next();
-                }
-                other if other.starts_with("--allow-path=") => {}
-                _ => kept.push(arg.clone()),
-            }
+    pub fn new(name: &str, exe: &Path, profile: &str) -> anyhow::Result<Self> {
+        if !exe.is_absolute() {
+            bail!("executable path `{}` is not absolute", exe.display());
         }
         Ok(Self {
-            command,
-            args: kept,
+            name: name.to_owned(),
+            command: exe
+                .to_str()
+                .with_context(|| format!("executable path `{}` is not valid UTF-8", exe.display()))?
+                .to_owned(),
+            args: serve_args(profile),
         })
     }
 
@@ -134,15 +104,19 @@ impl ServerSpec {
     }
 }
 
-/// Абсолютный путь к бинарнику строкой (UTF-8).
-fn command_string(exe: &Path) -> anyhow::Result<String> {
-    if !exe.is_absolute() {
-        bail!("executable path `{}` is not absolute", exe.display());
+/// Запускает ли команда `command` бинарник `sourcecraft-mcp` (по имени файла, с `.exe` или
+/// без; разделители — любой ОС).
+pub fn is_own_command(command: &str) -> bool {
+    let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    // Имя с `.exe` — путь Windows: регистр там не важен. Без `.exe` имя сравнивается точно.
+    match file.len().checked_sub(".exe".len()) {
+        Some(split)
+            if file.is_char_boundary(split) && file[split..].eq_ignore_ascii_case(".exe") =>
+        {
+            file[..split].eq_ignore_ascii_case(EXE_STEM)
+        }
+        _ => file == EXE_STEM,
     }
-    Ok(exe
-        .to_str()
-        .with_context(|| format!("executable path `{}` is not valid UTF-8", exe.display()))?
-        .to_owned())
 }
 
 /// Склеивает аргументы в строку для показа, экранируя их как в POSIX shell.
@@ -173,79 +147,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_spec_args() {
+    fn server_spec_names_only_the_profile() {
         let exe = PathBuf::from(TEST_EXE);
-        let spec = ServerSpec::new(&exe, "codex", &ProfileSettings::default()).unwrap();
+        let spec = ServerSpec::new(SERVER_NAME, &exe, "codex").unwrap();
+        assert_eq!(spec.name, "sourcecraft");
         assert_eq!(spec.command, TEST_EXE);
         assert_eq!(spec.args, ["serve", "--profile", "codex"]);
-
-        let settings = ProfileSettings {
-            client: None,
-            allow_write: true,
-            allow_destructive: true,
-            allow_path: vec![PathBuf::from(TEST_EXE)],
-            toolsets: vec!["repos".into(), "issues".into()],
-            allow_secret_values: true,
-            dynamic_toolsets: true,
-        };
-        let spec = ServerSpec::new(&exe, "ci", &settings).unwrap();
-        // Права профиля в регистрацию не попадают.
-        assert_eq!(
-            spec.args,
-            [
-                "serve",
-                "--profile",
-                "ci",
-                "--toolsets",
-                "repos,issues",
-                "--allow-secret-values",
-                "--dynamic-toolsets"
-            ]
-        );
-    }
-
-    #[test]
-    fn access_flags_are_dropped_from_old_registrations() {
-        let exe = PathBuf::from(TEST_EXE);
-        let old: Vec<String> = [
-            "serve",
-            "--profile",
-            "ci",
-            "--allow-write",
-            "--allow-destructive",
-            "--allow-path",
-            "/srv/a",
-            "--allow-path=/srv/b",
-            "--toolsets",
-            "issues",
-            "--allow-secret-values",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        let spec = ServerSpec::without_access_flags(&exe, &old).unwrap();
-        assert_eq!(spec.command, TEST_EXE);
-        assert_eq!(
-            spec.args,
-            [
-                "serve",
-                "--profile",
-                "ci",
-                "--toolsets",
-                "issues",
-                "--allow-secret-values"
-            ]
-        );
-        assert!(ServerSpec::without_access_flags(Path::new("x"), &old).is_err());
     }
 
     #[test]
     fn server_spec_requires_absolute_path() {
-        let spec = ServerSpec::new(
-            Path::new("sourcecraft-mcp"),
-            "x",
-            &ProfileSettings::default(),
-        );
-        assert!(spec.is_err());
+        assert!(ServerSpec::new(SERVER_NAME, Path::new("sourcecraft-mcp"), "x").is_err());
+    }
+
+    #[test]
+    fn recognizes_own_command() {
+        for own in [
+            "sourcecraft-mcp",
+            "/opt/homebrew/bin/sourcecraft-mcp",
+            r"C:\tools\sourcecraft-mcp.exe",
+            "C:/Tools/SOURCECRAFT-MCP.EXE",
+        ] {
+            assert!(is_own_command(own), "{own}");
+        }
+        for foreign in [
+            "",
+            ".exe",
+            "сервер.exe",
+            "/usr/bin/node",
+            "/usr/local/bin/SourceCraft-MCP",
+            "/opt/sourcecraft-mcp/index.js",
+            r"C:\tools\sourcecraft-mcp-old.exe",
+        ] {
+            assert!(!is_own_command(foreign), "{foreign}");
+        }
     }
 
     #[test]

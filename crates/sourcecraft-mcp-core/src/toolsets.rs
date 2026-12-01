@@ -4,11 +4,14 @@
 //! нижний регистр, каждая серия символов кроме `a-z0-9` заменяется на `-`, крайние `-`
 //! отбрасываются. Например, `Repository | PullRequest` → `repository-pullrequest`,
 //! `CI/CD` → `ci-cd`. Набор выбирается точным совпадением slug: `repository` не включает
-//! `repository-pullrequest`.
+//! `repository-pullrequest`. `all` включает все наборы.
 
 use std::collections::BTreeMap;
 
 use sourcecraft_api::spec::operations;
+
+/// Имя, которое включает все наборы.
+pub const ALL_TOOLSETS: &str = "all";
 
 /// Набор инструментов: slug, исходный тег и число операций в спецификации.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +57,8 @@ pub fn available_toolsets() -> Vec<Toolset> {
 
 /// Проверяет имена наборов и приводит их к виду slug (без пробелов по краям).
 ///
-/// Пустые элементы пропускаются. Неизвестный набор — ошибка со списком допустимых.
+/// Пустые элементы пропускаются, `all` раскрывается во все наборы. Неизвестный набор —
+/// ошибка со списком допустимых.
 pub fn normalize_toolsets<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, String> {
     let known = available_toolsets();
     let mut result = Vec::new();
@@ -63,10 +67,13 @@ pub fn normalize_toolsets<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, Str
         if name.is_empty() {
             continue;
         }
+        if name == ALL_TOOLSETS {
+            return Ok(known.into_iter().map(|t| t.slug).collect());
+        }
         if !known.iter().any(|t| t.slug == name) {
             let list: Vec<&str> = known.iter().map(|t| t.slug.as_str()).collect();
             return Err(format!(
-                "unknown toolset `{name}`; available toolsets: {}",
+                "unknown toolset `{name}`; available toolsets: {}, or `{ALL_TOOLSETS}`",
                 list.join(", ")
             ));
         }
@@ -75,6 +82,11 @@ pub fn normalize_toolsets<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, Str
         }
     }
     Ok(result)
+}
+
+/// Выбраны ли все наборы; `names` — результат [`normalize_toolsets`].
+pub fn is_every_toolset(names: &[String]) -> bool {
+    names.len() == available_toolsets().len()
 }
 
 #[cfg(test)]
@@ -127,6 +139,16 @@ mod tests {
         );
         let err = normalize_toolsets(&["repos"]).unwrap_err();
         assert!(err.contains("unknown toolset `repos`"));
-        assert!(err.contains("repository-pullrequest"));
+        assert!(err.contains("repository-pullrequest") && err.contains("`all`"));
+        assert!(!is_every_toolset(&["issues".to_owned()]));
+    }
+
+    #[test]
+    fn all_selects_every_toolset() {
+        let all = normalize_toolsets(&["issues", "all"]).unwrap();
+        assert!(is_every_toolset(&all));
+        let slugs: Vec<String> = available_toolsets().into_iter().map(|t| t.slug).collect();
+        assert_eq!(all, slugs);
+        assert!(!slugs.iter().any(|slug| slug == ALL_TOOLSETS));
     }
 }

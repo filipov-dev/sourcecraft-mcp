@@ -299,8 +299,8 @@ fn name_clash_with_builtin_stops_the_server() {
 }
 
 /// Имена служебных инструментов заняты всегда, в том числе инструментов динамических наборов
-/// без `--dynamic-toolsets` и `secret_copy` без `--allow-write`: файл не должен ломаться
-/// от смены флагов.
+/// в обычном режиме и `secret_copy` в режиме чтения: файл не должен ломаться от смены
+/// настроек сервера.
 #[test]
 fn name_clash_with_service_tools_stops_the_server() {
     for name in [

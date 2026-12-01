@@ -76,7 +76,7 @@ brew uninstall filipov-dev/tap/sourcecraft-mcp
 brew untap filipov-dev/tap
 ```
 
-`connect` записывает в конфигурацию клиента путь `…/bin/sourcecraft-mcp`, а не путь внутри `Cellar`, поэтому после `brew upgrade` клиенты запускают новую версию без повторного подключения.
+На macOS `connect` записывает в конфигурацию клиента путь `…/bin/sourcecraft-mcp`, а не путь внутри `Cellar`, поэтому после `brew upgrade` клиенты запускают новую версию без повторного подключения. В Linux система сообщает программе путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать: повторите `connect` (или нажмите `f` на вкладке Clients в `sourcecraft-mcp ui`) либо один раз впишите в конфигурацию клиента путь, который печатает `command -v sourcecraft-mcp`.
 
 ## Готовый архив
 

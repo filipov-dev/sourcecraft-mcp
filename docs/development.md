@@ -5,8 +5,8 @@
 | Крейт | Назначение |
 | --- | --- |
 | `crates/sourcecraft-api` | Спецификация SourceCraft, генератор таблицы операций (`build.rs`), исполнитель HTTP-запросов, хранилище токенов. |
-| `crates/sourcecraft-mcp-core` | MCP-инструменты: реестр, уровни доступа, наборы, `api_request`, `api_search`, `secret_set`, вырезание секретов, политика файлов. Не зависит от транспорта. |
-| `crates/sourcecraft-mcp` | Бинарник: CLI (`serve`, `connect`, `auth`, `secret`, `toolsets`, `tools`) и транспорты stdio и HTTP (`src/cli/serve/http_server.rs`). |
+| `crates/sourcecraft-mcp-core` | MCP-инструменты: реестр, уровни доступа, наборы, `api_request`, `api_search`, `secret_set`, `secret_copy`, вырезание секретов, политика файлов. Не зависит от транспорта. |
+| `crates/sourcecraft-mcp` | Бинарник: CLI (`serve`, `connect`, `auth`, `secret`, `call`, `ui`, `toolsets`, `tools`) и транспорты stdio и HTTP (`src/cli/serve/http_server.rs`). |
 
 ## Сборка и проверки
 

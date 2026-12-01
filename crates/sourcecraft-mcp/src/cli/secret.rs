@@ -12,7 +12,8 @@
 //! не защитила бы (`exec` с преобразованием значения обходит маскирование), поэтому граница —
 //! явный флаг `--reveal` и предупреждение, а не ложное ощущение запрета.
 //!
-//! Токен берётся только из системного хранилища по профилю, как у `serve`.
+//! Токен берётся только из системного хранилища по профилю, как у `serve`, и уходит только на
+//! адрес API из [`ProfileUrl`]: на macOS — одобренный владельцем.
 
 mod copy;
 mod exec;
@@ -28,12 +29,15 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use clap::{Args, Subcommand};
+use mcp_kit::approval::{self, ApprovalStore};
+use sourcecraft_api::auth::{KeyringStore, TokenStore};
 use sourcecraft_api::executor::{ApiClient, ClientConfig};
 use sourcecraft_api::keychain::SystemKeychain;
 
-use crate::base_url::{BASE_URL_ENV, resolve_base_url};
+use crate::base_url::ProfileUrl;
+use crate::clients::EXE_STEM;
 pub use crate::profiles::PROFILE_ENV;
-use crate::profiles::load_profile_explained;
+use crate::profiles::{ProfileRepo, load_token};
 use fetch::{RepoTarget, Secrets, fetch_secrets, repo_target};
 
 /// Таймаут запроса к API.
@@ -103,7 +107,7 @@ Examples:
   sourcecraft-mcp secret copy sc://acme/web/DEPLOY_KEY sc://acme/api/DEPLOY_KEY
   sourcecraft-mcp secret copy keychain://deploy.example.com/ci sc://acme/web/DEPLOY_PASSWORD";
 
-/// Профиль, репозиторий и адрес API — общие аргументы всех команд `secret`.
+/// Профиль и репозиторий — общие аргументы команд `secret`, кроме `copy`.
 #[derive(Debug, Args)]
 pub struct TargetArgs {
     /// Token profile stored in the system keychain.
@@ -118,9 +122,6 @@ pub struct TargetArgs {
     /// Secret group [default: the API default group].
     #[arg(long, value_name = "NAME")]
     pub group: Option<String>,
-    /// SourceCraft API URL [default: $SOURCECRAFT_BASE_URL or https://api.sourcecraft.tech].
-    #[arg(long, value_name = "URL")]
-    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -256,7 +257,7 @@ pub async fn run(command: SecretCommand) -> anyhow::Result<ExitCode> {
         SecretCommand::Copy(args) => {
             // Ссылки проверяем до обращения к keychain и API.
             let (source, destination) = copy::parse_refs(&args)?;
-            let client = api_client(&args.profile, args.base_url.as_deref())?;
+            let client = api_client(&args.profile)?;
             let report = copy::copy(
                 &client,
                 std::sync::Arc::new(SystemKeychain),
@@ -325,22 +326,43 @@ async fn run_exec(args: ExecArgs) -> anyhow::Result<ExitCode> {
 /// Клиент API для профиля и репозиторий из аргументов.
 fn connect(target: &TargetArgs) -> anyhow::Result<(ApiClient, RepoTarget)> {
     let repo = repo_target(target.repo.as_deref(), target.repo_id.as_deref())?;
-    let client = api_client(&target.profile, target.base_url.as_deref())?;
+    let client = api_client(&target.profile)?;
     Ok((client, repo))
 }
 
-/// Клиент API с токеном профиля.
-fn api_client(profile: &str, base_url: Option<&str>) -> anyhow::Result<ApiClient> {
-    let from_env = std::env::var(BASE_URL_ENV).ok();
-    let base_url = resolve_base_url(base_url, from_env.as_deref())?;
-    let (_settings, token) = load_profile_explained(profile)?;
-    ApiClient::new(ClientConfig {
-        base_url,
-        token: Some(token),
+/// Клиент API с токеном профиля. Если адрес профиля не действует, предупреждает в stderr.
+fn api_client(profile: &str) -> anyhow::Result<ApiClient> {
+    let approvals = approval::platform_store(EXE_STEM);
+    let (config, warning) = client_config(
+        profile,
+        &ProfileRepo::open_default()?,
+        &KeyringStore,
+        approvals.as_deref(),
+    )?;
+    if let Some(warning) = warning {
+        warn(warning);
+    }
+    ApiClient::new(config).map_err(|err| anyhow!("cannot create the SourceCraft API client: {err}"))
+}
+
+/// Настройки клиента API: адрес — одобренный адрес профиля, иначе по умолчанию
+/// ([`ProfileUrl`]); затем токен. Второе значение — предупреждение об адресе. Пределы
+/// профиля не действуют: они для ответов агенту, а здесь нужен весь список секретов.
+fn client_config(
+    profile: &str,
+    repo: &ProfileRepo,
+    store: &dyn TokenStore,
+    approvals: Option<&dyn ApprovalStore>,
+) -> anyhow::Result<(ClientConfig, Option<String>)> {
+    let access = repo.settings(profile)?.config().access;
+    let address = ProfileUrl::resolve(approvals, profile, &access)?;
+    let config = ClientConfig {
+        base_url: address.url,
+        token: Some(load_token(store, profile)?),
         timeout: TIMEOUT,
         max_response_bytes: MAX_RESPONSE_BYTES,
-    })
-    .map_err(|err| anyhow!("cannot create the SourceCraft API client: {err}"))
+    };
+    Ok((config, address.warning))
 }
 
 fn require<'a>(secrets: &'a Secrets, key: &str) -> anyhow::Result<&'a [u8]> {
@@ -359,8 +381,12 @@ fn warn(message: String) {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
+    use sourcecraft_api::ApiToken;
+    use sourcecraft_api::auth::MemoryStore;
 
     use super::*;
+    use crate::profiles::ProfileSettings;
 
     #[derive(Debug, Parser)]
     struct Wrapper {
@@ -491,6 +517,66 @@ mod tests {
         };
         let err = run(SecretCommand::Get(args)).await.unwrap_err().to_string();
         assert!(err.contains("only with --reveal"), "{err}");
+    }
+
+    #[test]
+    fn the_token_goes_only_to_an_approved_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let store = MemoryStore::new();
+        store.set("ci", &ApiToken::new("test-token")).unwrap();
+        let approvals = MemoryApprovals::default();
+        let config = || client_config("ci", &repo, &store, Some(&approvals)).unwrap();
+        let default = crate::base_url::parse(None).unwrap();
+
+        // Профиля в файле нет: адрес по умолчанию, без предупреждения.
+        let (plain, warning) = config();
+        assert_eq!(plain.base_url, default);
+        assert_eq!(plain.token.unwrap().expose(), "test-token");
+        assert_eq!(warning, None);
+
+        let settings = ProfileSettings {
+            base_url: Some("https://sc.example.com".into()),
+            ..ProfileSettings::default()
+        };
+        repo.upsert("ci", settings.clone()).unwrap();
+        let (unapproved, warning) = config();
+        assert_eq!(unapproved.base_url, default);
+        assert!(warning.unwrap().contains("sourcecraft-mcp ui"));
+
+        approvals.save("ci", &settings.config().access).unwrap();
+        let (approved, warning) = config();
+        assert_eq!(approved.base_url.as_str(), "https://sc.example.com/");
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn a_wrong_address_fails_before_the_token_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let settings = ProfileSettings {
+            base_url: Some("http://sc.example.com".into()),
+            ..ProfileSettings::default()
+        };
+        repo.upsert("ci", settings).unwrap();
+        // Токена в хранилище нет, но ошибка — про адрес.
+        let err = client_config("ci", &repo, &MemoryStore::new(), None).unwrap_err();
+        assert!(format!("{err:#}").contains("`base_url`"), "{err:#}");
+    }
+
+    #[test]
+    fn the_address_is_not_an_argument() {
+        assert!(parse(&["list", "--repo", "a/b", "--base-url", "https://x.test"]).is_err());
+        assert!(
+            parse(&[
+                "copy",
+                "--base-url",
+                "https://x.test",
+                "sc://a/b/K",
+                "sc://a/c/K"
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]

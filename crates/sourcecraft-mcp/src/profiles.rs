@@ -1,18 +1,20 @@
 //! Профили токенов: настройки в `~/.config/sourcecraft-mcp/profiles.toml`, токен — в системном
 //! хранилище под именем профиля.
 //!
-//! В файле профилей нет токенов и других секретов: только то, что `connect` зарегистрировал
-//! в MCP-клиенте.
+//! В файле профилей нет токенов и других секретов. Настройки меняет `sourcecraft-mcp ui`;
+//! `connect` и `auth login` создают профиль с настройками по умолчанию (только чтение) и
+//! настройки существующего не трогают.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use mcp_kit::ProfileAccess;
+use mcp_kit::settings::Limits;
+use mcp_kit::{ProfileAccess, ProfileConfig};
 use serde::{Deserialize, Serialize};
-use sourcecraft_api::auth::{AuthError, KeyringStore, TokenStore};
-use sourcecraft_api::{AccessLevel, ApiToken};
+use sourcecraft_api::ApiToken;
+use sourcecraft_api::auth::{AuthError, TokenStore};
 
 /// Переменная окружения, которая переопределяет каталог конфигурации (нужна для тестов).
 pub const CONFIG_DIR_ENV: &str = "SOURCECRAFT_MCP_CONFIG_DIR";
@@ -26,76 +28,101 @@ pub const DEFAULT_PROFILE: &str = "default";
 /// Переменная окружения с профилем для `call` и `secret` (`serve` её не читает).
 pub const PROFILE_ENV: &str = "SOURCECRAFT_MCP_PROFILE";
 
+/// Разрешение сервиса: показывать значения секретов по явному запросу.
+pub const SECRET_VALUES: &str = "secret_values";
+/// Разрешение сервиса: `secret_copy` читает записи системного хранилища (`keychain://`).
+pub const KEYCHAIN_SOURCE: &str = "keychain_source";
+/// Разрешение сервиса: адрес API, куда уходит токен (см. [`crate::base_url`]).
+pub const BASE_URL: &str = "base_url";
+
 /// Максимальная длина имени профиля.
 const MAX_PROFILE_LEN: usize = 64;
 
-/// Настройки профиля. Токена здесь нет.
+/// Настройки профиля. Токена здесь нет. Необязательные поля не записываются, пока не заданы:
+/// так файл остаётся коротким.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfileSettings {
     /// MCP-клиент, в котором зарегистрирован профиль (`claude-code`, `codex`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
-    /// Разрешены операции записи. Флаг `serve --allow-write` права только сужает.
+    /// Разрешены операции записи.
     pub allow_write: bool,
-    /// Разрешены удаляющие операции. Флаг `serve --allow-destructive` права только сужает.
+    /// Разрешены удаляющие операции (подразумевает запись).
     pub allow_destructive: bool,
-    /// Дополнительные каталоги для локальных файлов инструментов (`serve --allow-path`
-    /// только сужает их). Абсолютные пути. Не записывается, если пусто.
+    /// Дополнительные каталоги для локальных файлов инструментов. Абсолютные пути.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_path: Vec<PathBuf>,
-    /// Включённые наборы инструментов (`serve --toolsets`); пустой список — набор по умолчанию.
+    /// Включённые наборы инструментов; пустой список — все.
     pub toolsets: Vec<String>,
-    /// Разрешено раскрывать значения секретов по явному запросу (`serve --allow-secret-values`).
+    /// Разрешение [`SECRET_VALUES`].
     pub allow_secret_values: bool,
-    /// Наборы инструментов включаются агентом по запросу (`serve --dynamic-toolsets`).
-    /// Не записывается, если выключено: файл остаётся читаемым прежними версиями.
+    /// Разрешение [`KEYCHAIN_SOURCE`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_keychain_source: bool,
+    /// Разрешение [`BASE_URL`]; без него — адрес API по умолчанию.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Наборы инструментов включаются агентом по запросу.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_toolsets: bool,
+    /// Файлы пользовательских инструментов помимо `tools.toml`. Абсолютные пути.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools_file: Vec<PathBuf>,
+    /// Таймаут одного запроса к API, секунды.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// Наибольший размер ответа агенту, байты.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
+    /// Фильтр логов в stderr.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
 }
 
 impl ProfileSettings {
-    /// Действующий уровень доступа профиля: удаление подразумевает запись.
-    ///
-    /// Учитывает оба флага, поэтому и старые профили с `allow_destructive = true` и
-    /// `allow_write = false` дают уровень `Destructive`.
-    pub fn access_level(&self) -> AccessLevel {
-        access_level(self.allow_write, self.allow_destructive)
+    /// Настройки сервера: права с разрешениями сервиса, наборы, файлы инструментов, пределы.
+    /// На macOS права сверяются с одобренными ([`mcp_kit::approval`]).
+    pub fn config(&self) -> ProfileConfig {
+        let level = mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive);
+        ProfileConfig {
+            access: ProfileAccess::new(level, self.allow_path.clone())
+                .with_switch(SECRET_VALUES, self.allow_secret_values)
+                .with_switch(KEYCHAIN_SOURCE, self.allow_keychain_source)
+                .with_text(BASE_URL, self.base_url.as_deref().map(str::trim)),
+            toolsets: self.toolsets.clone(),
+            dynamic_toolsets: self.dynamic_toolsets,
+            tools_file: self.tools_file.clone(),
+            limits: Limits {
+                timeout: self.timeout,
+                max_response_bytes: self.max_response_bytes,
+                log_level: self.log_level.clone(),
+            },
+        }
     }
 
-    /// Права профиля: уровень доступа и каталоги. Флаги `serve` их только сужают, на macOS
-    /// они ещё и сверяются с одобренными (см. [`mcp_kit::approval`]).
-    pub fn access(&self) -> ProfileAccess {
-        ProfileAccess::new(
-            mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive),
-            self.allow_path.clone(),
-        )
-    }
-
-    /// Записывает права в настройки.
-    pub fn set_access(&mut self, access: &ProfileAccess) {
+    /// Записывает настройки сервера. Остальное (`client`) не меняется.
+    pub fn set_config(&mut self, config: &ProfileConfig) {
+        let access = &config.access;
         (self.allow_write, self.allow_destructive) = access.level.to_flags();
         self.allow_path = access.allow_path.clone();
+        self.allow_secret_values = access.switch(SECRET_VALUES);
+        self.allow_keychain_source = access.switch(KEYCHAIN_SOURCE);
+        self.base_url = access.text(BASE_URL).map(str::to_owned);
+        self.toolsets = config.toolsets.clone();
+        self.dynamic_toolsets = config.dynamic_toolsets;
+        self.tools_file = config.tools_file.clone();
+        self.timeout = config.limits.timeout;
+        self.max_response_bytes = config.limits.max_response_bytes;
+        self.log_level = config.limits.log_level.clone();
     }
 
-    /// Приводит флаги доступа к действующему уровню: `allow_destructive` включает `allow_write`.
-    pub fn normalized(mut self) -> Self {
-        let access = self.access_level();
-        self.allow_write = access.allows(AccessLevel::Write);
-        self.allow_destructive = access == AccessLevel::Destructive;
+    /// Приводит флаги доступа к действующему уровню: `allow_destructive` включает
+    /// `allow_write`.
+    fn normalized(mut self) -> Self {
+        (self.allow_write, self.allow_destructive) =
+            mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive).to_flags();
         self
-    }
-}
-
-/// Уровень доступа по флагам `--allow-write` и `--allow-destructive`: удаление подразумевает
-/// запись. Единое правило для `serve`, `connect` и `auth status`.
-pub fn access_level(allow_write: bool, allow_destructive: bool) -> AccessLevel {
-    if allow_destructive {
-        AccessLevel::Destructive
-    } else if allow_write {
-        AccessLevel::Write
-    } else {
-        AccessLevel::Read
     }
 }
 
@@ -157,6 +184,12 @@ impl ProfileRepo {
         Ok(self.load()?.profiles.remove(name))
     }
 
+    /// Настройки профиля `name`; профиля нет в файле — настройки по умолчанию.
+    pub fn settings(&self, name: &str) -> anyhow::Result<ProfileSettings> {
+        validate_profile_name(name)?;
+        Ok(self.get(name)?.unwrap_or_default())
+    }
+
     /// Все профили файла по имени.
     pub fn list(&self) -> anyhow::Result<BTreeMap<String, ProfileSettings>> {
         Ok(self.load()?.profiles)
@@ -215,42 +248,16 @@ pub fn validate_profile_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Загружает профиль для `serve`: настройки из `profiles.toml` и токен из системного хранилища.
-///
-/// Если профиля нет в файле, но токен сохранён (например, через `auth login`), возвращаются
-/// настройки по умолчанию (только чтение).
-pub fn load_profile(name: &str) -> anyhow::Result<(ProfileSettings, ApiToken)> {
-    load_profile_with(&ProfileRepo::open_default()?, &KeyringStore, name)
-}
-
-/// То же, что [`load_profile`], но отсутствие токена превращается в понятную пользователю
-/// ошибку с подсказкой, как его сохранить (для `serve` и `secret`).
-pub fn load_profile_explained(name: &str) -> anyhow::Result<(ProfileSettings, ApiToken)> {
-    load_profile(name).map_err(|err| explain_load_error(err, name))
-}
-
-/// Ошибка загрузки профиля для пользователя: без токена — подсказка, как его сохранить.
-pub fn explain_load_error(err: anyhow::Error, name: &str) -> anyhow::Error {
-    match err.downcast_ref::<AuthError>() {
-        Some(AuthError::NotFound { .. }) => anyhow::anyhow!(
+/// Токен профиля из хранилища `store`. Токена нет — ошибка с подсказкой, как его сохранить.
+pub fn load_token(store: &dyn TokenStore, name: &str) -> anyhow::Result<ApiToken> {
+    store.get(name).map_err(|err| match err {
+        AuthError::NotFound { .. } => anyhow::anyhow!(
             "no SourceCraft token is stored for profile `{name}`. Store one with \
              `sourcecraft-mcp auth login --profile {name}` or register a client with \
              `sourcecraft-mcp connect <client> --profile {name}`"
         ),
-        _ => err.context(format!("cannot load profile `{name}`")),
-    }
-}
-
-/// То же, что [`load_profile`], с явными файлом профилей и хранилищем токенов.
-pub fn load_profile_with(
-    repo: &ProfileRepo,
-    store: &dyn TokenStore,
-    name: &str,
-) -> anyhow::Result<(ProfileSettings, ApiToken)> {
-    validate_profile_name(name)?;
-    let settings = repo.get(name)?.unwrap_or_default();
-    let token = store.get(name)?;
-    Ok((settings, token))
+        err => anyhow::Error::from(err).context(format!("cannot load profile `{name}`")),
+    })
 }
 
 #[cfg(test)]
@@ -262,40 +269,115 @@ mod tests {
         ProfileSettings {
             client: Some("codex".into()),
             allow_write: true,
-            allow_destructive: false,
-            allow_path: vec![],
             toolsets: vec!["repos".into(), "issues".into()],
             allow_secret_values: true,
             dynamic_toolsets: true,
+            ..ProfileSettings::default()
         }
     }
 
     #[test]
-    fn access_round_trip() {
+    fn config_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let repo = ProfileRepo::in_dir(dir.path());
-        let mut settings = sample();
-        assert_eq!(settings.access().level, mcp_kit::AccessLevel::Write);
-        let root = dir.path().join("files");
-        settings.set_access(&ProfileAccess::new(
-            mcp_kit::AccessLevel::Destructive,
-            vec![root.clone()],
-        ));
+        let full = ProfileConfig {
+            access: ProfileAccess::new(
+                mcp_kit::AccessLevel::Destructive,
+                vec![dir.path().join("files")],
+            )
+            .with_switch(SECRET_VALUES, true)
+            .with_switch(KEYCHAIN_SOURCE, true)
+            .with_text(BASE_URL, Some("https://sc.example.com")),
+            toolsets: vec!["issues".into()],
+            dynamic_toolsets: true,
+            tools_file: vec![dir.path().join("team.toml")],
+            limits: Limits {
+                timeout: Some(30),
+                max_response_bytes: Some(1024),
+                log_level: Some("info".into()),
+            },
+        };
+        let mut settings = ProfileSettings {
+            client: Some("codex".into()),
+            ..ProfileSettings::default()
+        };
+        settings.set_config(&full);
         assert!(settings.allow_write && settings.allow_destructive);
         repo.upsert("work", settings.clone()).unwrap();
-        let text = fs::read_to_string(repo.path()).unwrap();
-        assert!(text.contains("allow_path = ["), "{text}");
         let loaded = repo.get("work").unwrap().unwrap();
-        assert_eq!(loaded.access().allow_path, vec![root]);
         assert_eq!(loaded, settings);
-        settings.set_access(&ProfileAccess::read_only());
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        assert!(settings.allow_path.is_empty());
-        assert_eq!(repo.list().unwrap().len(), 1);
-        // Без каталогов поле не записывается: файл читается и прежними версиями.
-        repo.upsert("plain", sample()).unwrap();
+        assert_eq!(loaded.config(), full);
+        assert_eq!(loaded.client.as_deref(), Some("codex"));
         let text = fs::read_to_string(repo.path()).unwrap();
-        assert_eq!(text.matches("allow_path").count(), 1, "{text}");
+        for line in [
+            "allow_keychain_source = true",
+            "base_url = \"https://sc.example.com\"",
+            "timeout = 30",
+            "max_response_bytes = 1024",
+            "log_level = \"info\"",
+            "tools_file = [",
+            "allow_path = [",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+
+        // Значения по умолчанию в файл не записываются, `client` остаётся.
+        settings.set_config(&ProfileConfig::default());
+        assert_eq!(
+            settings,
+            ProfileSettings {
+                client: Some("codex".into()),
+                ..ProfileSettings::default()
+            }
+        );
+        repo.upsert("work", settings).unwrap();
+        let text = fs::read_to_string(repo.path()).unwrap();
+        assert_eq!(
+            text.trim(),
+            "[profiles.work]\nclient = \"codex\"\nallow_write = false\n\
+             allow_destructive = false\ntoolsets = []\nallow_secret_values = false"
+        );
+    }
+
+    /// Файл прежней версии читается как есть; раскрытие значений секретов стало разрешением.
+    #[test]
+    fn reads_a_file_of_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let text = "[profiles.codex]\nclient = \"codex\"\nallow_write = true\n\
+                    allow_destructive = false\nallow_path = [\"/srv/files\"]\n\
+                    toolsets = [\"issues\"]\nallow_secret_values = true\n\
+                    dynamic_toolsets = true\n";
+        fs::write(repo.path(), text).unwrap();
+        let settings = repo.get("codex").unwrap().unwrap();
+        let config = settings.config();
+        assert_eq!(config.access.level, mcp_kit::AccessLevel::Write);
+        assert_eq!(config.access.allow_path, [PathBuf::from("/srv/files")]);
+        assert!(config.access.switch(SECRET_VALUES));
+        assert!(!config.access.switch(KEYCHAIN_SOURCE));
+        assert_eq!(config.access.text(BASE_URL), None);
+        assert_eq!(config.toolsets, ["issues"]);
+        assert!(config.dynamic_toolsets);
+        assert!(config.tools_file.is_empty());
+        assert_eq!(config.limits, Limits::default());
+        // Сохранение без изменений не меняет файл.
+        repo.upsert("codex", settings).unwrap();
+        assert_eq!(fs::read_to_string(repo.path()).unwrap(), text);
+    }
+
+    #[test]
+    fn blank_base_url_is_the_default_address() {
+        for (value, expected) in [
+            ("", None),
+            ("  ", None),
+            (" https://sc.example.com ", Some("https://sc.example.com")),
+        ] {
+            let settings = ProfileSettings {
+                base_url: Some(value.into()),
+                ..ProfileSettings::default()
+            };
+            assert_eq!(settings.config().access.text(BASE_URL), expected);
+        }
     }
 
     #[test]
@@ -346,22 +428,22 @@ mod tests {
 
     #[test]
     fn destructive_implies_write() {
-        let cases = [
+        use mcp_kit::AccessLevel;
+
+        for (write, destructive, level) in [
             (false, false, AccessLevel::Read),
             (true, false, AccessLevel::Write),
             (false, true, AccessLevel::Destructive),
             (true, true, AccessLevel::Destructive),
-        ];
-        for (write, destructive, level) in cases {
-            assert_eq!(access_level(write, destructive), level);
+        ] {
             let settings = ProfileSettings {
                 allow_write: write,
                 allow_destructive: destructive,
                 ..ProfileSettings::default()
             };
-            assert_eq!(settings.access_level(), level);
+            assert_eq!(settings.config().access.level, level);
             let normalized = settings.normalized();
-            assert_eq!(normalized.access_level(), level);
+            assert_eq!(normalized.config().access.level, level);
             assert_eq!(normalized.allow_write, level != AccessLevel::Read);
             assert_eq!(
                 normalized.allow_destructive,
@@ -378,7 +460,7 @@ mod tests {
         fs::write(repo.path(), "[profiles.old]\nallow_destructive = true\n").unwrap();
         let old = repo.get("old").unwrap().unwrap();
         assert!(!old.allow_write);
-        assert_eq!(old.access_level(), AccessLevel::Destructive);
+        assert_eq!(old.config().access.level, mcp_kit::AccessLevel::Destructive);
 
         let settings = ProfileSettings {
             allow_destructive: true,
@@ -409,23 +491,20 @@ mod tests {
     }
 
     #[test]
-    fn load_profile_requires_token() {
+    fn missing_profile_has_default_settings_and_a_missing_token_is_explained() {
         let dir = tempfile::tempdir().unwrap();
         let repo = ProfileRepo::in_dir(dir.path());
+        assert_eq!(repo.settings("bare").unwrap(), ProfileSettings::default());
+        let err = repo.settings("a/b").unwrap_err();
+        assert!(err.to_string().contains("invalid profile name"), "{err}");
+
         let store = MemoryStore::new();
-        repo.upsert("codex", sample()).unwrap();
-
-        let err = load_profile_with(&repo, &store, "codex").unwrap_err();
-        assert!(err.to_string().contains("не найден"), "{err}");
-
+        let err = load_token(&store, "codex").unwrap_err();
+        assert!(
+            err.to_string().contains("auth login --profile codex"),
+            "{err}"
+        );
         store.set("codex", &ApiToken::new("t")).unwrap();
-        let (settings, token) = load_profile_with(&repo, &store, "codex").unwrap();
-        assert_eq!(settings, sample());
-        assert_eq!(token.expose(), "t");
-
-        // Токен без записи в profiles.toml — настройки по умолчанию.
-        store.set("bare", &ApiToken::new("t2")).unwrap();
-        let (settings, _) = load_profile_with(&repo, &store, "bare").unwrap();
-        assert_eq!(settings, ProfileSettings::default());
+        assert_eq!(load_token(&store, "codex").unwrap().expose(), "t");
     }
 }

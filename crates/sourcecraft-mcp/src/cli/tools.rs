@@ -1,8 +1,9 @@
 //! Пользовательские инструменты: загрузка `tools.toml` для `serve` и `sourcecraft-mcp tools check`.
 //!
 //! Файл пользователя `~/.config/sourcecraft-mcp/tools.toml` читается всегда, если он есть.
-//! Другие файлы (например, из репозитория проекта) — только по явному `--tools-file`: файл
-//! из клонированного репозитория — недоверенный ввод и не должен молча добавлять инструменты.
+//! Другие файлы (например, из репозитория проекта) — только из настройки профиля
+//! `tools_file`, а в HTTP-режиме — из поля `tools_file` файла настроек: файл из
+//! клонированного репозитория — недоверенный ввод и не должен молча добавлять инструменты.
 //! Проверку определений и имён выполняет ядро (`sourcecraft_mcp_core::custom_tools`).
 
 use std::path::{Path, PathBuf};
@@ -13,43 +14,49 @@ use sourcecraft_api::AccessLevel;
 use sourcecraft_mcp_core::custom_tools::check_names;
 use sourcecraft_mcp_core::{CustomTool, CustomToolsFile};
 
-use crate::profiles::{ProfileRepo, config_dir};
+use crate::clients::EXE_STEM;
+use crate::profiles::{DEFAULT_PROFILE, PROFILE_ENV, ProfileRepo};
 
 /// Имя файла пользовательских инструментов в каталоге конфигурации.
 pub const TOOLS_FILE: &str = "tools.toml";
 
 #[derive(Debug, Subcommand)]
 pub enum ToolsCommand {
-    /// Validate custom tool files and list the tools they define.
+    /// Validate the custom tools of a profile and list them.
     Check(CheckArgs),
 }
 
 #[derive(Debug, Args)]
 #[command(after_help = "\
-The user file ~/.config/sourcecraft-mcp/tools.toml is always checked when it exists. Pass the \
-same --tools-file options as to `serve` to check additional files.")]
+Custom tools come from the user file tools.toml next to profiles.toml \
+(~/.config/sourcecraft-mcp/tools.toml), when it exists, and from the custom tools files of the \
+profile, which are set in `sourcecraft-mcp ui`.")]
 pub struct CheckArgs {
-    /// Additional custom tools file, as passed to `serve --tools-file`. Repeatable.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
+    /// Profile with the custom tools files.
+    #[arg(long, env = PROFILE_ENV, default_value = DEFAULT_PROFILE)]
+    pub profile: String,
 }
 
 pub fn run(command: ToolsCommand) -> anyhow::Result<()> {
     match command {
         ToolsCommand::Check(args) => {
-            let tools = load(&args.tools_file)?;
-            print!("{}", render(&tools));
+            print!("{}", check(&ProfileRepo::open_default()?, &args.profile)?);
             Ok(())
         }
     }
 }
 
-/// Путь к файлу пользователя; `None` — каталог конфигурации неизвестен.
-pub fn default_tools_file() -> Option<PathBuf> {
-    config_dir().ok().map(|dir| dir.join(TOOLS_FILE))
+/// Загружает инструменты профиля так же, как `serve`, и возвращает их таблицу.
+fn check(repo: &ProfileRepo, profile: &str) -> anyhow::Result<String> {
+    let config = repo.settings(profile)?.config();
+    config.validate().map_err(|err| {
+        anyhow!("invalid settings of profile `{profile}`: {err}. Fix them in `{EXE_STEM} ui`")
+    })?;
+    let user = user_tools_file(repo);
+    Ok(render(&load(Some(&user), &config.tools_file)?, &user))
 }
 
-/// Файл пользователя рядом с файлом профилей `repo` (в тестах — во временном каталоге).
+/// Файл пользователя: рядом с файлом профилей `repo`.
 pub fn user_tools_file(repo: &ProfileRepo) -> PathBuf {
     repo.path()
         .parent()
@@ -57,23 +64,13 @@ pub fn user_tools_file(repo: &ProfileRepo) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(TOOLS_FILE))
 }
 
-/// Загружает инструменты из файла пользователя (если он есть) и из `extra` (обязательны).
-pub fn load(extra: &[PathBuf]) -> anyhow::Result<Vec<CustomTool>> {
-    load_with(default_tools_file().as_deref(), extra)
-}
-
-/// То же, что [`load`], с явным путём файла пользователя: файла может и не быть.
-pub fn load_with(default: Option<&Path>, extra: &[PathBuf]) -> anyhow::Result<Vec<CustomTool>> {
-    let default = default.filter(|path| path.exists());
-    load_files(default, extra)
-}
-
-fn load_files(default: Option<&Path>, extra: &[PathBuf]) -> anyhow::Result<Vec<CustomTool>> {
+/// Загружает инструменты из файла пользователя `user` (если он есть) и из `extra`
+/// (обязательны). Один и тот же файл, указанный дважды, читается один раз.
+pub fn load(user: Option<&Path>, extra: &[PathBuf]) -> anyhow::Result<Vec<CustomTool>> {
     let mut tools = Vec::new();
-    // Один и тот же файл, переданный дважды (например, файл пользователя ещё и через
-    // `--tools-file`), читается один раз.
     let mut seen = Vec::new();
-    for path in default
+    for path in user
+        .filter(|path| path.exists())
         .into_iter()
         .chain(extra.iter().map(PathBuf::as_path))
     {
@@ -100,13 +97,10 @@ fn load_file(path: &Path) -> anyhow::Result<Vec<CustomTool>> {
         .collect()
 }
 
-/// Таблица инструментов для `tools check`.
-fn render(tools: &[CustomTool]) -> String {
+/// Таблица инструментов для `tools check`; `user` — путь к файлу пользователя.
+fn render(tools: &[CustomTool], user: &Path) -> String {
     if tools.is_empty() {
-        let hint = default_tools_file()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| format!("~/.config/sourcecraft-mcp/{TOOLS_FILE}"));
-        return format!("No custom tools defined (user file: {hint}).\n");
+        return format!("No custom tools defined (user file: {}).\n", user.display());
     }
     let width = tools
         .iter()
@@ -138,10 +132,11 @@ fn render(tools: &[CustomTool]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::profiles::ProfileSettings;
 
-    const SAMPLE: &str = r#"
+    pub const SAMPLE: &str = r#"
 [[tools]]
 name = "my_open_prs"
 description = "My open pull requests in the acme organization"
@@ -179,22 +174,57 @@ arguments = [
     fn loads_and_renders() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "tools.toml", SAMPLE);
-        let tools = load_files(Some(&path), &[]).unwrap();
+        let tools = load(Some(&path), &[]).unwrap();
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0].access, AccessLevel::Read);
         assert_eq!(tools[1].access, AccessLevel::Write);
-        let table = render(&tools);
+        let table = render(&tools, &path);
         assert!(table.contains("my_open_prs"), "{table}");
         assert!(table.contains("write"), "{table}");
         assert!(table.contains("POST /repos/{org}/{repo}/issues/{issue}/comments"));
-        assert!(render(&[]).contains("No custom tools"));
+        let empty = render(&[], Path::new("/conf/tools.toml"));
+        assert!(
+            empty.contains("No custom tools defined (user file: /conf/tools.toml)"),
+            "{empty}"
+        );
+        // Файла пользователя может не быть.
+        let absent = dir.path().join("absent.toml");
+        assert!(load(Some(&absent), &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn check_reads_the_files_of_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path().join("config"));
+        let project = write(dir.path(), "project.toml", SAMPLE);
+        let save = |tools_file| {
+            let settings = ProfileSettings {
+                tools_file,
+                ..ProfileSettings::default()
+            };
+            repo.upsert("ci", settings).unwrap();
+        };
+
+        save(vec![project]);
+        let table = check(&repo, "ci").unwrap();
+        assert!(table.contains("my_open_prs"), "{table}");
+        assert!(table.contains("project.toml"), "{table}");
+        // Файлы другого профиля не читаются.
+        let empty = check(&repo, "default").unwrap();
+        assert!(empty.contains("No custom tools"), "{empty}");
+
+        // Относительный путь сервер не примет: он зависел бы от рабочего каталога клиента.
+        save(vec!["project.toml".into()]);
+        let err = check(&repo, "ci").unwrap_err().to_string();
+        assert!(err.contains("profile `ci`"), "{err}");
+        assert!(err.contains("sourcecraft-mcp ui"), "{err}");
     }
 
     #[test]
     fn reports_errors_with_file_name() {
         let dir = tempfile::tempdir().unwrap();
         let bad_toml = write(dir.path(), "a.toml", "[[tools]\nname = 1");
-        let err = load_files(None, &[bad_toml]).unwrap_err().to_string();
+        let err = load(None, &[bad_toml]).unwrap_err().to_string();
         assert!(err.contains("a.toml: invalid tools file"), "{err}");
 
         let unknown = write(
@@ -203,22 +233,22 @@ arguments = [
             "[[tools]]\nname = \"x\"\ndescription = \"d\"\nmethod = \"GET\"\npath = \"/user\"\n\
              headers = { Authorization = \"x\" }\n",
         );
-        let err = load_files(None, &[unknown]).unwrap_err().to_string();
+        let err = load(None, &[unknown]).unwrap_err().to_string();
         assert!(err.contains("unknown field `headers`"), "{err}");
 
         let missing = dir.path().join("missing.toml");
-        let err = load_files(None, &[missing]).unwrap_err().to_string();
+        let err = load(None, &[missing]).unwrap_err().to_string();
         assert!(err.contains("cannot read"), "{err}");
 
         let user = write(dir.path(), "tools.toml", SAMPLE);
         assert_eq!(
-            load_files(Some(&user), std::slice::from_ref(&user))
+            load(Some(&user), std::slice::from_ref(&user))
                 .unwrap()
                 .len(),
             2
         );
         let project = write(dir.path(), "project.toml", SAMPLE);
-        let err = load_files(Some(&user), &[project]).unwrap_err().to_string();
+        let err = load(Some(&user), &[project]).unwrap_err().to_string();
         assert!(err.contains("defined more than once"), "{err}");
     }
 }

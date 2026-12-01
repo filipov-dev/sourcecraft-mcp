@@ -23,9 +23,6 @@ pub struct CopyArgs {
     /// Token profile stored in the system keychain.
     #[arg(long, env = super::PROFILE_ENV, default_value = "default")]
     pub profile: String,
-    /// SourceCraft API URL [default: $SOURCECRAFT_BASE_URL or https://api.sourcecraft.tech].
-    #[arg(long, value_name = "URL")]
-    pub base_url: Option<String>,
     /// Overwrite the destination if it already exists.
     #[arg(long)]
     pub force: bool,

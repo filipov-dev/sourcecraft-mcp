@@ -1,25 +1,24 @@
 //! `sourcecraft-mcp connect` — подключение сервера к MCP-клиенту.
 //!
 //! Сценарий: инструкция по созданию токена и форма создания в браузере → скрытый ввод →
-//! проверка `GET /user` → токен в системное хранилище, настройки в `profiles.toml` (права —
-//! только если заданы флаги; на macOS повышение прав одобряется Touch ID или паролем) →
-//! регистрация сервера в клиенте после подтверждения, без флагов доступа. Токен не попадает
-//! ни в аргументы, ни в конфигурацию клиента.
+//! проверка `GET /user` → токен в системное хранилище, профиль в `profiles.toml` → регистрация
+//! `serve --profile <имя>` в клиенте после подтверждения. Новый профиль — только чтение;
+//! настройки существующего не меняются (их меняет `sourcecraft-mcp ui`). Токен не попадает ни
+//! в аргументы, ни в конфигурацию клиента.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalStore, Presence};
-use mcp_kit::{AccessLevel, ProfileAccess};
+use mcp_kit::AccessLevel;
+use mcp_kit::approval;
 use sourcecraft_api::ApiToken;
 use sourcecraft_api::auth::{KEYRING_SERVICE, KeyringStore, TokenStore};
-use sourcecraft_mcp_core::normalize_toolsets;
 
 use crate::browser::{BrowserDecision, BrowserEnv, SkipReason, TOKEN_FORM_URL, decide};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
-use crate::clients::{ClientKind, EXE_STEM, Scope, ServerSpec, codex};
-use crate::profiles::{ProfileRepo, ProfileSettings, validate_profile_name};
+use crate::clients::{ClientKind, EXE_STEM, SERVER_NAME, Scope, ServerSpec, codex};
+use crate::profiles::{ProfileRepo, validate_profile_name};
 use crate::ui::{TerminalUi, Ui};
 use crate::verify::{ApiVerifier, TokenVerifier};
 
@@ -30,13 +29,13 @@ pub const PAT_DOCS_URL: &str = "https://sourcecraft.dev/portal/docs/en/sourcecra
 #[command(after_help = "\
 The token is read with hidden input and stored only in the system keychain \
 (macOS Keychain, Windows Credential Manager or Secret Service on Linux) under the profile name. \
-The client config gets only the command `sourcecraft-mcp serve --profile <profile> ...`, \
-without access flags.
+The client config gets only the command `sourcecraft-mcp serve --profile <profile>`.
 
-The access is a setting of the profile: --allow-write and --allow-destructive change it \
-(without them the profile keeps its access, read-only for a new profile), and \
-`sourcecraft-mcp ui` changes it later. On macOS, raising the access asks for Touch ID or the \
-macOS password; access that is not approved does not take effect.
+A new profile is read-only; an existing profile keeps its settings. Change the access and the \
+other settings in `sourcecraft-mcp ui`.
+
+The token is checked at the approved API address of the profile, or at the standard one. For \
+another server, connect with --skip-check, then set the address in `sourcecraft-mcp ui`.
 
 When a new token is needed, the token creation page opens in the default browser; over SSH, \
 without a graphical session or with --no-browser only its link is printed.
@@ -52,24 +51,6 @@ pub struct ConnectArgs {
     /// Where to register the server in the client. Codex supports only `user`.
     #[arg(long, value_enum, default_value_t = Scope::User)]
     pub scope: Scope,
-    /// Set the access of the profile to write: tools that create or modify data in
-    /// SourceCraft.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Set the access of the profile to destructive: also tools that delete data in
-    /// SourceCraft (implies --allow-write).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable (see `sourcecraft-mcp toolsets`). Default: all.
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Let the agent ask to see repository secret values (`serve --allow-secret-values`).
-    #[arg(long)]
-    pub allow_secret_values: bool,
-    /// Start with only the search, request and toolset tools; the agent loads toolsets on
-    /// demand (`serve --dynamic-toolsets`). Needs a client that reloads the tool list.
-    #[arg(long)]
-    pub dynamic_toolsets: bool,
     /// Do not ask for confirmation before changing the client config.
     #[arg(long, short = 'y')]
     pub yes: bool,
@@ -81,19 +62,36 @@ pub struct ConnectArgs {
     pub no_browser: bool,
 }
 
+impl ConnectArgs {
+    /// Имя профиля: явное или по имени клиента.
+    fn profile(&self) -> &str {
+        self.profile
+            .as_deref()
+            .unwrap_or_else(|| self.client.name())
+    }
+}
+
 pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("cannot determine the path of sourcecraft-mcp")?;
     let codex_home = match args.client {
         ClientKind::Codex => codex::default_codex_home()?,
         ClientKind::ClaudeCode => PathBuf::new(),
     };
-    let approvals = approval::platform_store(EXE_STEM);
-    let presence = approval::platform_presence();
+    let repo = ProfileRepo::open_default()?;
+    let verifier = if args.skip_check {
+        None
+    } else {
+        let approvals = approval::platform_store(EXE_STEM);
+        Some(ApiVerifier::for_profile(
+            &repo,
+            approvals.as_deref(),
+            args.profile(),
+        )?)
+    };
     let mut env = ConnectEnv {
-        approval: approvals.as_deref().zip(presence.as_deref()),
         store: &KeyringStore,
-        repo: &ProfileRepo::open_default()?,
-        verifier: &ApiVerifier::new()?,
+        repo: &repo,
+        verifier: verifier.as_ref(),
         runner: &mut SystemRunner,
         ui: &mut TerminalUi,
         exe,
@@ -105,11 +103,10 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
 
 /// Зависимости `connect`; в тестах подменяются хранилищем в памяти и временными каталогами.
 pub struct ConnectEnv<'a, V> {
-    /// Одобрение прав (macOS); `None` — платформа без одобрения.
-    pub approval: Option<(&'a dyn ApprovalStore, &'a dyn Presence)>,
     pub store: &'a dyn TokenStore,
     pub repo: &'a ProfileRepo,
-    pub verifier: &'a V,
+    /// Проверка токена; `None` — без проверки (`--skip-check`).
+    pub verifier: Option<&'a V>,
     pub runner: &'a mut dyn CommandRunner,
     pub ui: &'a mut dyn Ui,
     pub exe: PathBuf,
@@ -181,68 +178,48 @@ pub async fn connect<V: TokenVerifier>(
     args: &ConnectArgs,
 ) -> anyhow::Result<()> {
     let client = args.client;
-    let profile = args
-        .profile
-        .clone()
-        .unwrap_or_else(|| client.name().to_owned());
-    validate_profile_name(&profile)?;
-    let toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow::anyhow!(err))?;
-    let requested_level = AccessLevel::requested_by_flags(args.allow_write, args.allow_destructive);
-    // Регистрация не зависит от прав профиля: флагов доступа в ней нет.
-    let spec = ServerSpec::new(
-        &env.exe,
-        &profile,
-        &ProfileSettings {
-            toolsets: toolsets.clone(),
-            allow_secret_values: args.allow_secret_values,
-            dynamic_toolsets: args.dynamic_toolsets,
-            ..ProfileSettings::default()
-        },
-    )?;
+    let profile = args.profile();
+    validate_profile_name(profile)?;
+    let spec = ServerSpec::new(SERVER_NAME, &env.exe, profile)?;
 
     // Проверки клиента — до ввода токена, чтобы не просить токен зря.
     match client {
         ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
         ClientKind::Codex => codex::ensure_scope(args.scope)?,
     }
-    let mut settings = env.repo.get(&profile)?.unwrap_or_default();
-    // Роли в подсказке о токене — по уровню, который будет у профиля.
-    let level = requested_level.unwrap_or(settings.access().level);
+    let mut settings = env.repo.settings(profile)?;
 
-    let stored = env.store.contains(&profile)?;
+    let stored = env.store.contains(profile)?;
     let token = if stored {
         env.ui.say(&format!(
             "Using the token already stored for profile `{profile}`. \
              To replace it run `sourcecraft-mcp auth login --profile {profile}`."
         ));
-        env.store.get(&profile)?
+        env.store.get(profile)?
     } else {
-        prompt_new_token(env.ui, &profile, level != AccessLevel::Read, env.browser)?
+        // Роли в подсказке — по уровню доступа профиля.
+        let allow_write = settings.config().access.level != AccessLevel::Read;
+        prompt_new_token(env.ui, profile, allow_write, env.browser)?
     };
 
-    if args.skip_check {
-        env.ui.say("Skipping the token check (--skip-check).");
-    } else {
-        let user = env.verifier.verify(&token).await?;
-        env.ui.say(&format!(
-            "Token is valid: signed in to SourceCraft as `{user}`."
-        ));
+    match env.verifier {
+        Some(verifier) => {
+            let user = verifier.verify(&token).await?;
+            env.ui.say(&format!(
+                "Token is valid: signed in to SourceCraft as `{user}`."
+            ));
+        }
+        None => env.ui.say("Skipping the token check (--skip-check)."),
     }
 
     if !stored {
-        env.store.set(&profile, &token)?;
+        env.store.set(profile, &token)?;
         env.ui.say(&format!(
             "Token saved in the system keychain (service `{KEYRING_SERVICE}`, account `{profile}`)."
         ));
     }
     settings.client = Some(client.name().to_owned());
-    settings.toolsets = toolsets;
-    settings.allow_secret_values = args.allow_secret_values;
-    settings.dynamic_toolsets = args.dynamic_toolsets;
-    if let Some(level) = requested_level {
-        change_access(env.ui, env.approval, &profile, &mut settings, level);
-    }
-    env.repo.upsert(&profile, settings)?;
+    env.repo.upsert(profile, settings)?;
     env.ui.say(&format!(
         "Profile `{profile}` saved to {}.",
         env.repo.path().display()
@@ -268,48 +245,22 @@ pub async fn connect<V: TokenVerifier>(
             client.name()
         ));
     }
+    env.ui.say(&format!(
+        "Change the access and the other settings of the profile in `{EXE_STEM} ui`."
+    ));
     Ok(())
-}
-
-/// Меняет уровень доступа профиля (каталоги профиля остаются). На macOS повышение сначала
-/// одобряется владельцем; отказ не останавливает `connect`: профиль сохраняет прежние права.
-fn change_access(
-    ui: &mut dyn Ui,
-    approval: Option<(&dyn ApprovalStore, &dyn Presence)>,
-    profile: &str,
-    settings: &mut ProfileSettings,
-    level: AccessLevel,
-) {
-    let before = settings.access();
-    let access = ProfileAccess::new(level, before.allow_path.clone());
-    let what = format!("{EXE_STEM} profile \"{profile}\"");
-    match approval::save_access_with(approval, profile, &what, &access, |access| {
-        settings.set_access(access);
-        Ok(())
-    }) {
-        Ok(saved) if saved.prompted => ui.say(&format!(
-            "Access `{}` approved on this Mac.",
-            saved.access.summary()
-        )),
-        Ok(_) => {}
-        Err(err) => ui.say(&format!(
-            "The access was not changed: {err}. The profile keeps `{}` access; change it later \
-             with `{EXE_STEM} ui` (profile `{profile}`).",
-            before.summary()
-        )),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
-    use mcp_kit::approval::testing::{FakePresence, MemoryStore as MemoryApprovals};
     use sourcecraft_api::ApiToken;
     use sourcecraft_api::auth::MemoryStore;
 
     use super::*;
     use crate::clients::claude::testing::FakeRunner;
+    use crate::profiles::ProfileSettings;
     use crate::ui::testing::ScriptedUi;
     use crate::verify::testing::FakeVerifier;
 
@@ -322,8 +273,6 @@ mod tests {
         ui: ScriptedUi,
         codex_home: PathBuf,
         browser: BrowserDecision,
-        /// Одобрение прав, как на macOS; `None` — как на Linux и Windows.
-        approval: Option<(MemoryApprovals, FakePresence)>,
     }
 
     impl Fixture {
@@ -339,21 +288,15 @@ mod tests {
                 ui: ScriptedUi::default(),
                 codex_home: dir.path().join("codex"),
                 browser: BrowserDecision::Skip(SkipReason::Flag),
-                approval: None,
                 _dir: dir,
             }
         }
 
         async fn connect(&mut self, args: &ConnectArgs) -> anyhow::Result<()> {
-            let approval = self
-                .approval
-                .as_ref()
-                .map(|(store, presence)| (store as &dyn ApprovalStore, presence as &dyn Presence));
             let mut env = ConnectEnv {
-                approval,
                 store: &self.store,
                 repo: &self.repo,
-                verifier: &self.verifier,
+                verifier: (!args.skip_check).then_some(&self.verifier),
                 runner: &mut self.runner,
                 ui: &mut self.ui,
                 exe: PathBuf::from(crate::clients::TEST_EXE),
@@ -369,11 +312,6 @@ mod tests {
             client,
             profile: None,
             scope: Scope::User,
-            allow_write: false,
-            allow_destructive: false,
-            toolsets: Vec::new(),
-            allow_secret_values: false,
-            dynamic_toolsets: false,
             yes: false,
             skip_check: false,
             no_browser: false,
@@ -385,24 +323,25 @@ mod tests {
         let mut fx = Fixture::new();
         fx.ui.tokens = [" good-token \n".to_owned()].into();
         fx.ui.answers = [true].into();
-        let mut args = args(ClientKind::Codex);
-        args.allow_write = true;
-        args.toolsets = vec!["repository".into(), " ".into()];
-
-        fx.connect(&args).await.unwrap();
+        fx.connect(&args(ClientKind::Codex)).await.unwrap();
 
         assert_eq!(fx.store.get("codex").unwrap().expose(), "good-token");
-        let settings = fx.repo.get("codex").unwrap().unwrap();
-        assert_eq!(settings.client.as_deref(), Some("codex"));
-        assert!(settings.allow_write);
-        assert_eq!(settings.toolsets, ["repository"]);
+        // Новый профиль — с настройками по умолчанию: только чтение.
+        assert_eq!(
+            fx.repo.get("codex").unwrap(),
+            Some(ProfileSettings {
+                client: Some("codex".into()),
+                ..ProfileSettings::default()
+            })
+        );
 
         let config = fs::read_to_string(codex::config_path(&fx.codex_home)).unwrap();
         assert!(
-            config
-                .contains(r#"args = ["serve", "--profile", "codex", "--toolsets", "repository"]"#)
+            config.contains(r#"args = ["serve", "--profile", "codex"]"#),
+            "{config}"
         );
         let output = fx.ui.text();
+        assert!(output.contains("in `sourcecraft-mcp ui`"), "{output}");
         assert!(output.contains("mcp-codex"));
         assert!(output.contains("test-user"));
         // Токен не выводится и не попадает в конфигурацию клиента.
@@ -412,97 +351,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_flags_change_the_profile_not_the_registration() {
-        // (--allow-write, --allow-destructive) -> сохранённые флаги; регистрация без флагов.
-        let cases = [(false, false), (true, false), (false, true), (true, true)];
-        for (write, destructive) in cases {
-            let mut fx = Fixture::new();
-            fx.ui.tokens = ["good-token".to_owned()].into();
-            let mut args = args(ClientKind::Codex);
-            args.allow_write = write;
-            args.allow_destructive = destructive;
-            args.yes = true;
-            fx.connect(&args).await.unwrap();
-
-            let settings = fx.repo.get("codex").unwrap().unwrap();
-            assert_eq!(settings.allow_write, write || destructive);
-            assert_eq!(settings.allow_destructive, destructive);
-
-            let expected = r#"args = ["serve", "--profile", "codex"]"#;
-            let config = fs::read_to_string(codex::config_path(&fx.codex_home)).unwrap();
-            assert!(config.contains(expected), "{config}\nexpected: {expected}");
-
-            let mut ui = ScriptedUi::default();
-            crate::cli::auth::status(&fx.store, &fx.repo, None, &mut ui, "codex").unwrap();
-            let text = ui.text();
-            let yes_no = |value: bool| if value { "yes" } else { "no" };
-            assert!(text.contains(&format!("Write:    {}", yes_no(write || destructive))));
-            assert!(text.contains(&format!("Delete:   {}", yes_no(destructive))));
-        }
-
-        // Без флагов права профиля не меняются, каталоги профиля сохраняются.
+    async fn an_existing_profile_keeps_its_settings() {
         let mut fx = Fixture::new();
         fx.store.set("codex", &ApiToken::new("good-token")).unwrap();
-        let root = fx._dir.path().join("files");
-        fx.repo
-            .upsert(
-                "codex",
-                ProfileSettings {
-                    allow_write: true,
-                    allow_path: vec![root.clone()],
-                    ..ProfileSettings::default()
-                },
-            )
-            .unwrap();
+        let settings = ProfileSettings {
+            client: None,
+            allow_write: true,
+            allow_destructive: true,
+            allow_path: vec![fx._dir.path().join("files")],
+            toolsets: vec!["issues".into()],
+            allow_secret_values: true,
+            allow_keychain_source: true,
+            base_url: Some("https://sc.example.com".into()),
+            dynamic_toolsets: true,
+            tools_file: vec![fx._dir.path().join("tools.toml")],
+            timeout: Some(5),
+            max_response_bytes: Some(2048),
+            log_level: Some("debug".into()),
+        };
+        fx.repo.upsert("codex", settings.clone()).unwrap();
         let mut args = args(ClientKind::Codex);
         args.yes = true;
         fx.connect(&args).await.unwrap();
-        let settings = fx.repo.get("codex").unwrap().unwrap();
-        assert!(settings.allow_write && !settings.allow_destructive);
-        assert_eq!(settings.allow_path, vec![root.clone()]);
-        // С флагом меняется только уровень.
-        args.allow_destructive = true;
-        fx.connect(&args).await.unwrap();
-        let settings = fx.repo.get("codex").unwrap().unwrap();
-        assert!(settings.allow_destructive);
-        assert_eq!(settings.allow_path, vec![root]);
+        assert_eq!(
+            fx.repo.get("codex").unwrap(),
+            Some(ProfileSettings {
+                client: Some("codex".into()),
+                ..settings
+            })
+        );
+        // Настройки профиля в регистрацию не попадают.
+        let config = fs::read_to_string(codex::config_path(&fx.codex_home)).unwrap();
+        assert!(
+            config.contains(r#"args = ["serve", "--profile", "codex"]"#),
+            "{config}"
+        );
     }
 
     #[tokio::test]
-    async fn raising_access_needs_approval_on_macos() {
+    async fn an_entry_with_removed_flags_is_updated() {
         let mut fx = Fixture::new();
         fx.store.set("codex", &ApiToken::new("good-token")).unwrap();
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(false)));
+        fs::create_dir_all(&fx.codex_home).unwrap();
+        fs::write(
+            codex::config_path(&fx.codex_home),
+            format!(
+                "[mcp_servers.sourcecraft]\ncommand = {:?}\nargs = [\"serve\", \
+                 \"--allow-write\"]\nstartup_timeout_sec = 30\n",
+                crate::clients::TEST_EXE
+            ),
+        )
+        .unwrap();
         let mut args = args(ClientKind::Codex);
-        args.allow_destructive = true;
         args.yes = true;
         fx.connect(&args).await.unwrap();
-        // Отказ: права прежние, но профиль и регистрация сохранены.
-        let settings = fx.repo.get("codex").unwrap().unwrap();
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        let text = fx.ui.text();
-        assert!(text.contains("The access was not changed"), "{text}");
+        let config = fs::read_to_string(codex::config_path(&fx.codex_home)).unwrap();
         assert!(
-            text.contains("`sourcecraft-mcp ui` (profile `codex`)"),
-            "{text}"
+            config.contains(r#"args = ["serve", "--profile", "codex"]"#),
+            "{config}"
         );
-        assert!(codex::config_path(&fx.codex_home).exists());
-
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(true)));
-        fx.ui = ScriptedUi::default();
-        fx.connect(&args).await.unwrap();
-        assert!(fx.repo.get("codex").unwrap().unwrap().allow_destructive);
-        let (approvals, presence) = fx.approval.as_ref().unwrap();
-        assert_eq!(presence.asked.get(), 1);
-        assert_eq!(
-            approvals.load("codex").unwrap().unwrap().level,
-            AccessLevel::Destructive
-        );
-        assert!(
-            fx.ui.text().contains("approved on this Mac"),
-            "{}",
-            fx.ui.text()
-        );
+        assert!(config.contains("startup_timeout_sec = 30"), "{config}");
+        assert!(!config.contains("--allow-write"), "{config}");
+        assert!(!fx.repo.get("codex").unwrap().unwrap().allow_write);
     }
 
     #[tokio::test]
@@ -621,6 +531,7 @@ mod tests {
                 claude::add_args(
                     Scope::Project,
                     &ServerSpec {
+                        name: SERVER_NAME.into(),
                         command: crate::clients::TEST_EXE.into(),
                         args: vec!["serve".into(), "--profile".into(), "claude-code".into()],
                     }

@@ -1,4 +1,4 @@
-//! `sourcecraft-mcp toolsets` — список наборов инструментов для `--toolsets`.
+//! `sourcecraft-mcp toolsets` — список наборов инструментов для настроек.
 
 use sourcecraft_mcp_core::{Toolset, available_toolsets};
 
@@ -23,8 +23,9 @@ fn render(toolsets: &[Toolset]) -> String {
         ));
     }
     out.push_str(
-        "\nPass a comma-separated list to `serve --toolsets` or `connect --toolsets`. \
-         Tools above the allowed access level stay hidden regardless of toolsets.\n",
+        "\nChoose the toolsets of a profile in `sourcecraft-mcp ui`; for HTTP, set `toolsets` in \
+         the config file. Tools above the allowed access level stay hidden regardless of \
+         toolsets.\n",
     );
     out
 }

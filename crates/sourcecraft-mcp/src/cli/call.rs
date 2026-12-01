@@ -1,22 +1,18 @@
 //! `sourcecraft-mcp call` — вызов инструментов сервера из консоли.
 //!
-//! Сервер собирается так же, как stdio-`serve` ([`Setup`]: права профиля, одобрение на macOS,
-//! флаги только сужают), и вызывается MCP-клиентом в этом же процессе ([`mcp_kit::call`]):
-//! проверка аргументов, уровни доступа и вырезание секретов те же, что у агента. По
-//! умолчанию доступны все наборы инструментов, без наборов по запросу.
+//! Сервер собирается так же, как в `serve` через stdio ([`Setup`]: настройки профиля,
+//! одобрение на macOS), и вызывается MCP-клиентом в этом же процессе ([`mcp_kit::call`]):
+//! проверка аргументов, уровни доступа и вырезание секретов те же, что у агента. Если в
+//! профиле включены наборы по запросу, доступны все наборы.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::anyhow;
 use clap::Args;
-use mcp_kit::approval;
 use mcp_kit::call::{self, CallArgs, Session, TerminalIo};
-use sourcecraft_api::auth::KeyringStore;
 
-use crate::cli::serve::{DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT_SECS, ServeArgs, Setup};
-use crate::clients::EXE_STEM;
-use crate::profiles::{DEFAULT_PROFILE, PROFILE_ENV, ProfileRepo};
+use crate::cli::serve::{Caller, Setup};
+use crate::profiles::{DEFAULT_PROFILE, PROFILE_ENV};
 
 const CALL_HELP: &str = "\
 Without TOOL, lists the tools the profile can use, with their access level. With TOOL and \
@@ -30,87 +26,28 @@ and objects; a comma-separated list for an array of strings), `name:=JSON` is al
   sourcecraft-mcp call list_repository_issues org_slug=acme repo_slug=web page_size=5
   sourcecraft-mcp call api_request method=GET path=/user jq=.username
 
-Access: the same as `serve` without flags: the access of the profile (approved on this Mac on \
-macOS); --allow-write, --allow-destructive and --allow-path only narrow it. Destructive tools \
-ask for confirmation unless --yes is given. Secret values stay hidden unless the profile allows \
-them. Every toolset is enabled unless --toolsets is given.";
+Options (--profile, --args, --schema, --yes, --raw) go before the first tool argument: \
+everything after it is passed to the tool.
+
+The settings are those of the profile, as in `serve`; they are changed only in \
+`sourcecraft-mcp ui`. On macOS the access must be approved there. If the profile loads toolsets \
+on demand, every toolset is available here. Destructive tools ask for confirmation unless --yes \
+is given. Secret values stay hidden unless the profile allows them.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = CALL_HELP)]
 pub struct CallCommand {
-    /// Token profile stored in the system keychain [default: default].
-    #[arg(long, env = PROFILE_ENV)]
-    pub profile: Option<String>,
-    /// Limit the access to write (the profile must allow it).
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Limit the access to destructive (the profile must allow it).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Limit the extra directories of the profile to this one. Repeatable.
-    #[arg(long, value_name = "DIR")]
-    pub allow_path: Vec<PathBuf>,
-    /// Comma-separated toolsets to enable [default: all].
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Additional custom tools file. Repeatable.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
-    /// SourceCraft API URL [default: $SOURCECRAFT_BASE_URL or https://api.sourcecraft.tech].
-    #[arg(long, value_name = "URL")]
-    pub base_url: Option<String>,
-    /// Timeout of one API request, in seconds.
-    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECS)]
-    pub timeout: u64,
-    /// Maximum size of an API response; larger responses are truncated.
-    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
-    pub max_response_bytes: usize,
+    /// Profile with the token and the settings of the server.
+    #[arg(long, env = PROFILE_ENV, default_value = DEFAULT_PROFILE)]
+    pub profile: String,
     #[command(flatten)]
     pub call: CallArgs,
 }
 
-impl CallCommand {
-    /// Аргументы `serve`, с которыми собирается сервер.
-    pub fn serve_args(&self) -> ServeArgs {
-        ServeArgs {
-            allow_write: self.allow_write,
-            allow_destructive: self.allow_destructive,
-            allow_path: self.allow_path.clone(),
-            toolsets: self.toolsets.clone(),
-            tools_file: self.tools_file.clone(),
-            base_url: self.base_url.clone(),
-            timeout: self.timeout,
-            max_response_bytes: self.max_response_bytes,
-            ..ServeArgs::for_profile(self.profile.as_deref().unwrap_or(DEFAULT_PROFILE))
-        }
-    }
-}
-
 pub async fn run(args: CallCommand) -> anyhow::Result<ExitCode> {
-    let repo = ProfileRepo::open_default()?;
-    let approvals = approval::platform_store(EXE_STEM);
-    let setup = load(&args, &KeyringStore, &repo, approvals.as_deref())?;
-    if let Some(warning) = &setup.warning {
-        eprintln!("{EXE_STEM}: {warning}");
-    }
+    let setup = Setup::start(&args.profile, Caller::Console)?;
     let outcome = call_with(setup, &args.call, &mut TerminalIo::default()).await?;
     Ok(ExitCode::from(outcome.exit_code()))
-}
-
-/// Настройки сервера для `call`: как у `serve`, но без `--toolsets` — все наборы (а не
-/// наборы профиля) и без наборов по запросу: в консоли они не нужны.
-pub fn load(
-    args: &CallCommand,
-    store: &dyn sourcecraft_api::auth::TokenStore,
-    repo: &ProfileRepo,
-    approvals: Option<&dyn approval::ApprovalStore>,
-) -> anyhow::Result<Setup> {
-    let mut setup = Setup::load(&args.serve_args(), store, repo, approvals)?;
-    if args.toolsets.is_empty() {
-        setup.options.toolsets = None;
-    }
-    setup.options.dynamic_toolsets = false;
-    Ok(setup)
 }
 
 /// Собирает сервер из `setup` и выполняет `call`. Отдельно от [`run`] для тестов.
@@ -140,7 +77,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::profiles::ProfileSettings;
+    use crate::profiles::{ProfileRepo, ProfileSettings};
 
     #[derive(Debug, Parser)]
     struct Wrapper {
@@ -185,7 +122,16 @@ mod tests {
         repo.upsert("ci", settings).unwrap();
         let store = MemoryStore::new();
         store.set("ci", &ApiToken::new("test-token")).unwrap();
-        let mut setup = load(args, &store, &repo, None).unwrap();
+        let settings = repo.settings(&args.profile).unwrap();
+        let mut setup = Setup::load(
+            &args.profile,
+            &settings,
+            Caller::Console,
+            &store,
+            &repo,
+            None,
+        )
+        .unwrap();
         setup.config.base_url = api.uri().parse().unwrap();
         // Фильтры — в потоке: бинарник тестов не умеет `jq-worker`.
         setup.options.jq = JqRunner::in_process();
@@ -196,7 +142,7 @@ mod tests {
         ProfileSettings {
             allow_write: write,
             allow_destructive: destructive,
-            // Наборы профиля и наборы по запросу не мешают консоли.
+            // С наборами по запросу в консоли доступны все наборы.
             toolsets: vec!["user".into()],
             dynamic_toolsets: true,
             ..ProfileSettings::default()
@@ -204,21 +150,39 @@ mod tests {
     }
 
     #[test]
-    fn parses_flags_and_tool_arguments() {
+    fn parses_the_profile_and_tool_arguments() {
         let args = parse(&[
             "--profile",
             "ci",
-            "--allow-write",
             "list_repository_issues",
             "org_slug=acme",
             "page_size=5",
         ]);
         assert_eq!(args.call.tool.as_deref(), Some("list_repository_issues"));
         assert_eq!(args.call.params, ["org_slug=acme", "page_size=5"]);
-        let serve = args.serve_args();
-        assert_eq!(serve.profile.as_deref(), Some("ci"));
-        assert!(serve.allow_write && !serve.dynamic_toolsets && !serve.http);
-        assert_eq!(parse(&[]).serve_args().profile(), "default");
+        assert_eq!(args.profile, "ci");
+        for removed in ["--allow-write", "--toolsets=user", "--base-url=http://x"] {
+            assert!(
+                Wrapper::try_parse_from(["call", removed]).is_err(),
+                "{removed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn toolsets_chosen_for_the_agent_apply_to_the_console() {
+        let api = MockServer::start().await;
+        let args = parse(&["--profile", "ci"]);
+        let fixed = ProfileSettings {
+            dynamic_toolsets: false,
+            ..settings(false, false)
+        };
+        let (_dir, setup) = load_setup(&args, fixed, &api);
+        let mut io = BufferIo::default();
+        call_with(setup, &args.call, &mut io).await.unwrap();
+        let list = String::from_utf8(io.out).unwrap();
+        assert!(list.contains("get_my_profile"), "{list}");
+        assert!(!list.contains("list_repository_issues"), "{list}");
     }
 
     #[tokio::test]
@@ -236,7 +200,7 @@ mod tests {
 
         let args = parse(&["--profile", "ci"]);
         let (_dir, setup) = load_setup(&args, settings(false, false), &api);
-        assert_eq!(setup.options.toolsets, None);
+        assert!(!setup.options.dynamic_toolsets);
         let mut io = BufferIo::default();
         let outcome = call_with(setup, &args.call, &mut io).await.unwrap();
         assert_eq!(outcome.exit_code(), 0);
@@ -261,29 +225,6 @@ mod tests {
         let out = String::from_utf8(io.out).unwrap();
         assert!(out.contains("test-user"), "{out}");
         assert!(!out.contains("test-token"), "{out}");
-    }
-
-    #[tokio::test]
-    async fn flags_beyond_the_profile_are_an_error() {
-        let api = MockServer::start().await;
-        let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path());
-        repo.upsert("ci", settings(false, false)).unwrap();
-        let store = MemoryStore::new();
-        store.set("ci", &ApiToken::new("test-token")).unwrap();
-        let err = load(
-            &parse(&["--profile", "ci", "--allow-write"]),
-            &store,
-            &repo,
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(
-            err.to_string().contains("profile allows only `read`"),
-            "{err}"
-        );
-        assert!(api.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -470,7 +470,7 @@ async fn custom_tools_are_registered_from_start() {
     expected.push("my_issues".to_owned());
     expected.sort();
     assert_eq!(names(&server), expected);
-    // Выше уровня доступа — не зарегистрирован, вызов объясняет, какой флаг нужен.
+    // Выше уровня доступа — не зарегистрирован, вызов объясняет, что нужно изменить.
     let result = server
         .call("new_issue", args(json!({"org": "a", "repo": "b"})))
         .await

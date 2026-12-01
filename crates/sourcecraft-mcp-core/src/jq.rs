@@ -48,7 +48,7 @@ pub const MAX_FILTER_LEN: usize = 4096;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Сколько байт ответа API читается, когда задан фильтр. Лимит ответа сервера
-/// (`--max-response-bytes`) применяется к результату фильтра, а не к исходному ответу,
+/// (`max_response_bytes`) применяется к результату фильтра, а не к исходному ответу,
 /// иначе фильтр получал бы обрезанный, невалидный JSON.
 pub const FILTER_INPUT_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -67,7 +67,7 @@ const MAX_ERROR_LEN: usize = 1000;
 const EXCLUDED_FUNS: &[&str] = &["env", "debug_empty", "stderr_empty"];
 
 /// Описание аргумента `jq` в схеме инструмента. Подробности — в инструкциях сервера,
-/// чтобы не повторять длинный текст в ~110 инструментах.
+/// чтобы не повторять длинный текст в ~120 инструментах.
 const ARG_DESCRIPTION: &str = "jq filter for the JSON response, e.g. `.items[] | {id, title}` \
     (see server instructions).";
 

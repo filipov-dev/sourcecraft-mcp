@@ -1,8 +1,8 @@
 //! Инструмент `api_search`: поиск по всем операциям SourceCraft API.
 //!
-//! Ищет и по незарегистрированным операциям (выше `max_access` или вне `--toolsets`), чтобы
-//! агент мог узнать, что операция существует и какой флаг её включает, а не изобретал обходные
-//! пути. Работает локально по таблице операций, в API не обращается.
+//! Ищет и по незарегистрированным операциям (выше `max_access` или вне включённых
+//! наборов), чтобы агент мог узнать, что операция существует и что её включает, а не
+//! изобретал обходные пути. Работает локально по таблице операций, в API не обращается.
 //!
 //! Оценка простая: запрос делится на слова (всё, что не буква и не цифра, — разделитель),
 //! каждое слово ищется подстрокой без учёта регистра в полях операции с весами; слово
@@ -18,7 +18,8 @@ use sourcecraft_api::spec::{OperationDef, ParamVariant, find, operations};
 use crate::dynamic_toolsets::ENABLE_TOOLSET_TOOL;
 use crate::error::ToolError;
 use crate::registry::{
-    EXCLUDED_OPERATIONS, ToolRegistry, access_enable_with, access_name, takes_local_file,
+    EXCLUDED_OPERATIONS, ToolRegistry, access_hint, access_name, settings_change, settings_place,
+    takes_local_file,
 };
 use crate::toolsets::{available_toolsets, toolset_slug};
 
@@ -291,7 +292,8 @@ fn describe(name: &str, registry: &ToolRegistry) -> Result<String, ToolError> {
     Ok(Value::Object(entry).to_string())
 }
 
-/// `registered`, а для незарегистрированных — флаги и что делать.
+/// `registered`, а для незарегистрированных — что их включает (`enable_with`) и что делать
+/// (`note`). Где настройки сервера, говорит [`settings_place`].
 fn insert_availability(entry: &mut Map<String, Value>, op: &OperationDef, registry: &ToolRegistry) {
     let registered = registry.get(op.tool_name).is_some();
     entry.insert("registered".into(), json!(registered));
@@ -313,13 +315,13 @@ fn insert_availability(entry: &mut Map<String, Value>, op: &OperationDef, regist
         return;
     }
     let local = registry.local_files();
-    let mut flags = Vec::new();
+    let mut needs = Vec::new();
     let access_ok = registry.max_access().allows(op.access);
     if !access_ok {
-        flags.push(access_enable_with(op.access, local));
+        needs.push(format!("`{}` access", access_name(op.access)));
     }
     if registry.is_dynamic() {
-        // Набор агент включает сам; флаг нужен только для уровня доступа.
+        // Набор агент включает сам; пользователь нужен только для уровня доступа.
         if access_ok {
             entry.insert(
                 "enable_with".into(),
@@ -338,23 +340,24 @@ fn insert_availability(entry: &mut Map<String, Value>, op: &OperationDef, regist
             return;
         }
     } else if !registry.toolset_enabled(op.tag) {
-        flags.push(format!("--toolsets {}", toolset_slug(op.tag)));
+        needs.push(format!("toolset `{}`", toolset_slug(op.tag)));
     }
-    // У локального сервера уровень — настройка профиля, а не флаг: части через `; `.
     entry.insert(
         "enable_with".into(),
-        json!(flags.join(if local { "; " } else { " " })),
+        json!(format!("{} {}", needs.join(" and "), settings_place(local))),
     );
     let note = if access_ok {
-        "Its toolset is not enabled: call the same method and path with `api_request`, or ask \
-         the user to add the toolset."
-    } else if local {
-        "Needs a higher access level than this server allows: ask the user to allow the access \
-         in `enable_with` for the server's profile (`sourcecraft-mcp ui`) and restart the MCP \
-         client, if the change is intended."
+        format!(
+            "Its toolset is not enabled: call the same method and path with `api_request`, or \
+             ask the user to enable the toolset {}.",
+            settings_change(local)
+        )
     } else {
-        "Needs a higher access level than this server allows: ask the user to restart the server \
-         with the flag in `enable_with` if the change is intended."
+        format!(
+            "Needs a higher access level than this server allows: if the change is intended, \
+             ask the user to {}.",
+            access_hint(op.access, local)
+        )
     };
     entry.insert("note".into(), json!(note));
 }
@@ -503,7 +506,7 @@ mod tests {
                 .contains("`enable_toolset`")
         );
 
-        // Выше уровня доступа — только флаг сервера, без `--toolsets`.
+        // Выше уровня доступа — только уровень: набор агент включит сам.
         let result = run(json!({"tool_name": "create_issue"}), &dynamic).unwrap();
         assert_eq!(
             result["enable_with"],
@@ -512,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn results_show_registration_and_flags() {
+    fn results_show_registration_and_what_enables_it() {
         let read = registry(AccessLevel::Read, None);
         let result = run(json!({"query": "create pull request", "limit": 3}), &read).unwrap();
         let first = &result["results"][0];
@@ -538,7 +541,10 @@ mod tests {
         let result = run(json!({"query": "create_pull_request"}), &issues).unwrap();
         let first = &result["results"][0];
         assert_eq!(first["registered"], false);
-        assert_eq!(first["enable_with"], "--toolsets repository-pullrequest");
+        assert_eq!(
+            first["enable_with"],
+            "toolset `repository-pullrequest` for the server's profile (`sourcecraft-mcp ui`)"
+        );
         assert!(first["note"].as_str().unwrap().contains("api_request"));
 
         let result = run(json!({"query": "create issue"}), &issues).unwrap();

@@ -1,4 +1,4 @@
-//! `serve --http`: MCP-сервер через Streamable HTTP (`POST /mcp`).
+//! `serve --http-config`: MCP-сервер через Streamable HTTP (`POST /mcp`).
 //!
 //! Профилей и хранилища токенов здесь нет. Каждый HTTP-запрос агента несёт его токен
 //! SourceCraft в `Authorization: Bearer <token>`:
@@ -8,7 +8,7 @@
 //! - `rmcp` передаёт части HTTP-запроса (`http::request::Parts`) в расширения запроса MCP,
 //!   откуда ядро берёт токен на каждый вызов инструмента ([`token_source`]);
 //! - ядро делает копию клиента API с этим токеном только на время вызова: токен уходит
-//!   только на `--base-url`, нигде не сохраняется и не пишется в логи.
+//!   только на адрес API из файла настроек, нигде не сохраняется и не пишется в логи.
 //!
 //! Сервер без состояния (stateless Streamable HTTP, ответы `application/json`): сессий нет,
 //! каждый POST обрабатывается независимо, поэтому токен одного запроса не переживает его.
@@ -42,6 +42,8 @@ pub const MCP_PATH: &str = "/mcp";
 pub const HEALTH_PATH: &str = "/health";
 /// Имена хостов, разрешённые в `Host` всегда.
 pub const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1"];
+/// Наибольший размер тела запроса к `/mcp` по умолчанию: 4 MiB.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// Максимальная длина токена в заголовке: больше — явно не токен SourceCraft.
 const MAX_TOKEN_LEN: usize = 4096;
 const REALM: &str = "Bearer realm=\"sourcecraft-mcp\"";
@@ -53,6 +55,8 @@ pub struct HttpOptions {
     pub allowed_hosts: Vec<String>,
     /// Допустимые `Origin` браузерных клиентов; пусто — любой присланный `Origin` отклоняется.
     pub allowed_origins: Vec<String>,
+    /// Наибольший размер тела запроса к `/mcp`.
+    pub max_request_bytes: usize,
 }
 
 /// Токен SourceCraft текущего HTTP-запроса. `Debug` не раскрывает значение ([`ApiToken`]).
@@ -70,7 +74,7 @@ pub fn token_source() -> TokenSource {
     }))
 }
 
-/// Разрешённые `Host`: loopback-имена, конкретный адрес из `--listen` и `--allowed-host`.
+/// Разрешённые `Host`: loopback-имена, конкретный адрес из `listen` и `allowed_hosts`.
 pub fn allowed_hosts(listen: SocketAddr, extra: &[String]) -> Vec<String> {
     let mut hosts: Vec<String> = LOOPBACK_HOSTS.iter().map(|h| (*h).to_owned()).collect();
     let ip = listen.ip();
@@ -97,6 +101,7 @@ pub fn router(
         .with_allowed_origins(options.allowed_origins.clone())
         // Пустой список `Origin` — отклонять любой присланный `Origin`, а не пропускать все.
         .enforce_origin_validation()
+        .with_max_request_body_bytes(options.max_request_bytes)
         // Без сессий: каждый запрос самостоятельный, сервер ничего не хранит между запросами.
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -140,6 +145,7 @@ pub async fn run(
         %addr,
         allowed_hosts = ?options.allowed_hosts,
         allowed_origins = ?options.allowed_origins,
+        max_request_bytes = options.max_request_bytes,
         "запуск MCP-сервера SourceCraft по HTTP"
     );
     eprintln!("sourcecraft-mcp: MCP endpoint http://{addr}{MCP_PATH}");

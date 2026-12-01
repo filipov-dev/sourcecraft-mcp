@@ -258,7 +258,7 @@ async fn keychain_source_is_rejected_by_default() {
     .await;
     assert_eq!(result.is_error, Some(true));
     let message = text(&result);
-    assert!(message.contains("--allow-keychain-source"), "{message}");
+    assert!(message.contains("sourcecraft-mcp ui"), "{message}");
     assert!(api.received_requests().await.unwrap().is_empty());
 }
 
@@ -279,7 +279,7 @@ async fn keychain_source_when_allowed() {
     assert!(output.contains(r#""result":"created""#), "{output}");
     assert!(!output.contains(VALUE), "{output}");
 
-    // Записи с токенами сервера недоступны и с флагом; назначением keychain быть не может.
+    // Записи с токенами сервера недоступны и с разрешением; назначением keychain быть не может.
     let result = copy(
         &server,
         "keychain://dev.filipov.sourcecraft-mcp/codex",
@@ -368,7 +368,7 @@ async fn remote_server_never_reads_the_keychain() {
     assert_eq!(result.is_error, Some(true));
     let message = text(&result);
     assert!(message.contains("HTTP mode"), "{message}");
-    assert!(!message.contains("--allow-keychain-source"), "{message}");
+    assert!(!message.contains("sourcecraft-mcp ui"), "{message}");
     assert!(api.received_requests().await.unwrap().is_empty());
 
     let result = call("sc://acme/web/API_TOKEN").await.unwrap();

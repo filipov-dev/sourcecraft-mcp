@@ -8,7 +8,7 @@ use std::process::Command;
 
 use anyhow::{Context, bail};
 
-use super::{SERVER_NAME, Scope, ServerSpec, shell_join};
+use super::{Scope, ServerSpec, shell_join};
 use crate::ui::Ui;
 
 /// Имя исполняемого файла Claude Code CLI.
@@ -50,9 +50,9 @@ impl CommandRunner for SystemRunner {
     }
 }
 
-/// Аргументы `claude mcp add --scope <scope> sourcecraft -- <exe> serve --profile <p> ...`.
+/// Аргументы `claude mcp add --scope <scope> <имя> -- <exe> serve --profile <p>`.
 pub fn add_args(scope: Scope, spec: &ServerSpec) -> Vec<String> {
-    let mut args: Vec<String> = ["mcp", "add", "--scope", scope.as_str(), SERVER_NAME, "--"]
+    let mut args: Vec<String> = ["mcp", "add", "--scope", scope.as_str(), &spec.name, "--"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -61,9 +61,9 @@ pub fn add_args(scope: Scope, spec: &ServerSpec) -> Vec<String> {
     args
 }
 
-/// Аргументы `claude mcp remove --scope <scope> sourcecraft`.
-pub fn remove_args(scope: Scope) -> Vec<String> {
-    ["mcp", "remove", "--scope", scope.as_str(), SERVER_NAME]
+/// Аргументы `claude mcp remove --scope <scope> <имя>`.
+pub fn remove_args(scope: Scope, spec: &ServerSpec) -> Vec<String> {
+    ["mcp", "remove", "--scope", scope.as_str(), &spec.name]
         .into_iter()
         .map(str::to_owned)
         .collect()
@@ -110,8 +110,9 @@ pub fn register(
 ) -> anyhow::Result<bool> {
     let add = add_args(scope, spec);
     ui.say(&format!(
-        "Claude Code ({} scope) will get MCP server `{SERVER_NAME}`:\n  {}",
+        "Claude Code ({} scope) will get MCP server `{}`:\n  {}",
         scope.as_str(),
+        spec.name,
         display(&add)
     ));
     if !yes && !ui.confirm("Register the server in Claude Code?")? {
@@ -126,10 +127,11 @@ pub fn register(
         bail!("`{}` failed: {}", display(&add), output.stderr.trim());
     }
 
-    let remove = remove_args(scope);
+    let remove = remove_args(scope, spec);
     ui.say(&format!(
-        "Claude Code already has an MCP server named `{SERVER_NAME}` in {} scope. \
+        "Claude Code already has an MCP server named `{}` in {} scope. \
          It will be replaced:\n  {}\n  {}",
+        spec.name,
         scope.as_str(),
         display(&remove),
         display(&add)
@@ -181,6 +183,7 @@ mod tests {
 
     fn spec() -> ServerSpec {
         ServerSpec {
+            name: "sourcecraft".into(),
             command: "/usr/local/bin/sourcecraft-mcp".into(),
             args: vec!["serve".into(), "--profile".into(), "claude-code".into()],
         }
@@ -204,7 +207,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            remove_args(Scope::Project),
+            remove_args(Scope::Project, &spec()),
             ["mcp", "remove", "--scope", "project", "sourcecraft"]
         );
     }
@@ -252,7 +255,7 @@ mod tests {
             runner.calls,
             [
                 add_args(Scope::User, &spec()),
-                remove_args(Scope::User),
+                remove_args(Scope::User, &spec()),
                 add_args(Scope::User, &spec())
             ]
         );

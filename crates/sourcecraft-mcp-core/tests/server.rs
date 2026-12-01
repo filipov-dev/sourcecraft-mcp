@@ -141,7 +141,7 @@ async fn read_only_server_end_to_end() {
     assert!(message.contains("repository not found"), "{message}");
     assert!(!message.contains(TEST_TOKEN));
 
-    // Инструмент записи не зарегистрирован, вызов объясняет, какой флаг нужен.
+    // Инструмент записи не зарегистрирован, вызов объясняет, что нужно изменить.
     let result = client
         .call_tool(
             CallToolRequestParams::new("create_pull_request").with_arguments(args(json!({
@@ -282,9 +282,9 @@ async fn secret_values_are_redacted_by_default() {
         "{listed}"
     );
     assert!(listed.contains("2 value(s) were replaced"), "{listed}");
-    assert!(listed.contains("--allow-secret-values"), "{listed}");
+    assert!(listed.contains("does not reveal secret values"), "{listed}");
 
-    // Без флага сервера раскрытие отклоняется, запрос в API не уходит.
+    // Без разрешения раскрытие отклоняется, запрос в API не уходит.
     let before = api.received_requests().await.unwrap().len();
     let result = call(
         &client,
@@ -292,7 +292,7 @@ async fn secret_values_are_redacted_by_default() {
         json!({"org_slug": "acme", "repo_slug": "web", "reveal_values": true}),
     )
     .await;
-    assert!(error_text(&result).contains("--allow-secret-values"));
+    assert!(error_text(&result).contains("sourcecraft-mcp ui"));
     assert_eq!(api.received_requests().await.unwrap().len(), before);
 
     // Тело ошибки эндпоинта секретов тоже очищается.
@@ -371,7 +371,7 @@ async fn secret_values_are_revealed_only_on_request() {
         "boolean"
     );
 
-    // Флаг сервера сам по себе значения не раскрывает.
+    // Разрешение само по себе значения не раскрывает.
     let result = call(
         &client,
         "list_secrets",

@@ -15,7 +15,7 @@
 //! - [`jq`] — фильтр ответа в стиле jq (аргумент `jq`);
 //! - [`toolsets`] — наборы инструментов по тегам спецификации;
 //! - [`dynamic_toolsets`] — `list_toolsets`, `enable_toolset`, `disable_toolset` (режим
-//!   `--dynamic-toolsets`).
+//!   наборов по запросу).
 //!
 //! Транспорт (stdio, HTTP) подключается в бинарнике `sourcecraft-mcp`. Ядро о транспорте
 //! знает две вещи, обе в настройках: работает ли сервер на машине агента
@@ -45,7 +45,7 @@ pub use files::{FilePolicy, FilePolicyError, LOCAL_FILES_DISABLED};
 pub use jq::JqRunner;
 pub use registry::{RegisteredTool, ToolKind, ToolRegistry};
 pub use server::{RequestTokenFn, SourceCraftServer, TokenSource};
-pub use toolsets::{Toolset, available_toolsets, normalize_toolsets, toolset_slug};
+pub use toolsets::{ALL_TOOLSETS, Toolset, available_toolsets, normalize_toolsets, toolset_slug};
 
 use std::sync::Arc;
 
@@ -90,7 +90,7 @@ pub struct ServerOptions {
     pub local_machine: bool,
     /// Доступ к системному хранилищу для источника `keychain://` в `secret_copy`. `None` —
     /// такие источники отклоняются (по умолчанию). Заполнять только для локального сервера
-    /// по явному флагу пользователя (`serve --allow-keychain-source`): агент читает записи
+    /// по одобренной настройке профиля (`allow_keychain_source`): агент читает записи
     /// хранилища этой машины и отправляет их в удалённый репозиторий. Без `local_machine`
     /// (HTTP) поле не действует: см. [`ServerOptions::keychain_source`].
     pub keychain_source: Option<Arc<dyn Keychain>>,

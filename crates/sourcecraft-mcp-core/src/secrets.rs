@@ -8,7 +8,7 @@
 //!   (slug или ID) проверяется так же, как в сгенерированных инструментах.
 //! - `reveal_values: true` у инструментов чтения секретов отключает вырезание значений
 //!   ([`crate::redact`]) для одного вызова. В схему аргумент попадает, только если сервер
-//!   запущен с `allow_secret_values`; без флага вызов с `reveal_values: true` отклоняется.
+//!   запущен с `allow_secret_values`; иначе вызов с `reveal_values: true` отклоняется.
 
 use std::sync::Arc;
 
@@ -125,8 +125,9 @@ pub fn take_reveal(
     if reveal && !allow_secret_values {
         return Err(ToolError::new(format!(
             "revealing secret values is disabled on this server: call `{}` without \
-             `{REVEAL_ARG}` to see the keys. Only the user can allow revealing values, by \
-             restarting the server with --allow-secret-values",
+             `{REVEAL_ARG}` to see the keys. Only the user can allow revealing values: in \
+             `sourcecraft-mcp ui` (in HTTP mode: `allow_secret_values` in the HTTP config file \
+             of the server)",
             op.tool_name
         )));
     }
@@ -680,7 +681,8 @@ mod tests {
 
         let mut a = args(json!({"reveal_values": true}));
         let err = take_reveal(list, &mut a, false).unwrap_err();
-        assert!(err.message().contains("--allow-secret-values"), "{err}");
+        assert!(err.message().contains("sourcecraft-mcp ui"), "{err}");
+        assert!(err.message().contains("HTTP config file"), "{err}");
 
         let mut a = args(json!({"reveal_values": false}));
         assert!(!take_reveal(list, &mut a, false).unwrap());

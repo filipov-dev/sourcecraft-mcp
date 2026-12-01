@@ -3,12 +3,15 @@
 use std::time::Duration;
 
 use anyhow::anyhow;
+use mcp_kit::approval::ApprovalStore;
 use sourcecraft_api::executor::{
     ApiClient, ApiError, ApiRequest, ApiResponse, ClientConfig, RequestBody, ResponseBody,
 };
 use sourcecraft_api::{ApiToken, HttpMethod};
 
-use crate::base_url::default_base_url;
+use crate::base_url::ProfileUrl;
+use crate::clients::EXE_STEM;
+use crate::profiles::ProfileRepo;
 
 /// Путь операции `GetMyProfile` (тег `User`) в спецификации SourceCraft.
 pub const CURRENT_USER_PATH: &str = "/user";
@@ -26,11 +29,21 @@ pub struct ApiVerifier {
 }
 
 impl ApiVerifier {
-    /// Проверка через API по адресу `SOURCECRAFT_BASE_URL` или адресу по умолчанию —
-    /// тому же, который использует `serve` без `--base-url`.
-    pub fn new() -> anyhow::Result<Self> {
+    /// Проверка нового токена профиля `profile` (`connect`, `auth login`): по одобренному
+    /// адресу профиля, иначе по адресу по умолчанию ([`ProfileUrl`]). Профиля ещё нет —
+    /// адрес по умолчанию. Если адрес профиля не действует, предупреждает в stderr.
+    pub fn for_profile(
+        repo: &ProfileRepo,
+        approvals: Option<&dyn ApprovalStore>,
+        profile: &str,
+    ) -> anyhow::Result<Self> {
+        let access = repo.settings(profile)?.config().access;
+        let address = ProfileUrl::resolve(approvals, profile, &access)?;
+        if let Some(warning) = &address.warning {
+            eprintln!("{EXE_STEM}: {warning}");
+        }
         Ok(Self {
-            base_url: default_base_url()?,
+            base_url: address.url,
         })
     }
 }
@@ -117,9 +130,11 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    use mcp_kit::approval::testing::MemoryStore;
     use serde_json::json;
 
     use super::*;
+    use crate::profiles::ProfileSettings;
 
     #[test]
     fn current_user_operation_exists_in_spec() {
@@ -130,6 +145,30 @@ mod tests {
             op.is_some(),
             "GET {CURRENT_USER_PATH} not found in operations"
         );
+    }
+
+    #[test]
+    fn a_new_token_is_checked_only_at_an_approved_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let approvals = MemoryStore::default();
+        let address = |profile| {
+            ApiVerifier::for_profile(&repo, Some(&approvals), profile)
+                .unwrap()
+                .base_url
+        };
+        let default = crate::base_url::parse(None).unwrap();
+        assert_eq!(address("new"), default);
+
+        let settings = ProfileSettings {
+            base_url: Some("https://sc.example.com".into()),
+            ..ProfileSettings::default()
+        };
+        repo.upsert("ci", settings.clone()).unwrap();
+        assert_eq!(address("ci"), default);
+        approvals.save("ci", &settings.config().access).unwrap();
+        assert_eq!(address("ci").as_str(), "https://sc.example.com/");
+        assert!(ApiVerifier::for_profile(&repo, None, "--evil").is_err());
     }
 
     #[test]

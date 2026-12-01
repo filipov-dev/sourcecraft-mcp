@@ -3,7 +3,7 @@
 //! Строится один раз при запуске из `sourcecraft_api::spec::operations()` с учётом
 //! [`ServerOptions`]: инструменты выше `max_access` и вне выбранных наборов не регистрируются,
 //! поэтому не видны в `tools/list` и не вызываются. Для незарегистрированных, но известных
-//! инструментов [`ToolRegistry::unavailable_reason`] объясняет, какой флаг их включает.
+//! инструментов [`ToolRegistry::unavailable_reason`] объясняет, что их включает.
 //!
 //! Инструменты, не связанные с одной операцией (`api_request`, `api_search`, `secret_set`),
 //! добавляются вариантами [`ToolKind`] и регистрируются здесь же.
@@ -40,7 +40,7 @@ use crate::secret_copy::{KeychainMode, SECRET_COPY_TOOL, secret_copy_tool};
 use crate::secrets::{
     SECRET_SET_TOOL, SET_SECRET_OPERATION, annotate_operation_tool, secret_set_tool,
 };
-use crate::toolsets::{normalize_toolsets, toolset_slug};
+use crate::toolsets::{is_every_toolset, normalize_toolsets, toolset_slug};
 
 /// Сгенерированные операции, которые не регистрируются как инструменты.
 ///
@@ -120,7 +120,7 @@ impl ToolRegistry {
         let toolsets = if options.dynamic_toolsets {
             Some(names)
         } else {
-            (!names.is_empty()).then_some(names)
+            (!names.is_empty() && !is_every_toolset(&names)).then_some(names)
         };
         check_names(&options.custom_tools)?;
         let mut custom = Vec::new();
@@ -379,18 +379,19 @@ impl ToolRegistry {
             return None;
         }
         let slug = toolset_slug(tag);
-        if !self.dynamic {
-            return Some(format!(
-                "tool `{name}` belongs to toolset `{slug}`, which is not enabled; ask the user to \
-                 add it to --toolsets"
-            ));
-        }
         // `secret_set` и `secret_copy` — не операции API, у них нет пути для `api_request`.
         let fallback = if find(name).is_some() {
             ", or call the same operation with `api_request`"
         } else {
             ""
         };
+        if !self.dynamic {
+            return Some(format!(
+                "tool `{name}` belongs to toolset `{slug}`, which is not enabled: ask the user to \
+                 enable the toolset {}{fallback}",
+                settings_change(self.local_files)
+            ));
+        }
         Some(format!(
             "tool `{name}` belongs to toolset `{slug}`, which is not enabled: call \
              `{ENABLE_TOOLSET_TOOL}` with `toolset: \"{slug}\"` first{fallback}"
@@ -471,40 +472,39 @@ pub fn access_name(access: AccessLevel) -> &'static str {
     }
 }
 
-/// Флаг HTTP-сервера, который включает уровень доступа `access`.
-pub fn access_flag(access: AccessLevel) -> &'static str {
-    match access {
-        AccessLevel::Read => "no extra flag",
-        AccessLevel::Write => "--allow-write",
-        AccessLevel::Destructive => "--allow-destructive",
+/// Где настройки сервера: у локального (`local_machine`) — в профиле, его меняет
+/// `sourcecraft-mcp ui`, в HTTP-режиме — в файле настроек сервера.
+pub fn settings_place(local_machine: bool) -> &'static str {
+    if local_machine {
+        "for the server's profile (`sourcecraft-mcp ui`)"
+    } else {
+        "in the HTTP config file of the server"
     }
+}
+
+/// Где пользователь меняет настройку и что потом перезапускает; фраза продолжает «allow …».
+pub fn settings_change(local_machine: bool) -> String {
+    format!(
+        "{} and restart the {}",
+        settings_place(local_machine),
+        if local_machine {
+            "MCP client"
+        } else {
+            "server"
+        }
+    )
 }
 
 /// Что пользователь делает, чтобы включить уровень `access`; фраза продолжает «Ask the user
-/// to …». Локальный сервер (`local_machine`, stdio): права — настройка профиля, флаги
-/// регистрации их не расширяют, а на macOS повышение ещё и одобряется Touch ID. HTTP-сервер:
-/// уровень задают флаги запуска.
+/// to …».
 pub fn access_hint(access: AccessLevel, local_machine: bool) -> String {
-    match (access, local_machine) {
-        (AccessLevel::Read, _) => "keep the read-only access".to_owned(),
-        (level, true) => format!(
-            "allow `{}` access for the server's profile with `sourcecraft-mcp ui` and restart \
-             the MCP client",
-            access_name(level)
+    match access {
+        AccessLevel::Read => "keep the read-only access".to_owned(),
+        level => format!(
+            "allow `{}` access {}",
+            access_name(level),
+            settings_change(local_machine)
         ),
-        (level, false) => format!("restart the server with {}", access_flag(level)),
-    }
-}
-
-/// Короткая форма [`access_hint`] для поля `enable_with` в `api_search`.
-pub fn access_enable_with(access: AccessLevel, local_machine: bool) -> String {
-    if local_machine {
-        format!(
-            "`{}` access for the server's profile (`sourcecraft-mcp ui`)",
-            access_name(access)
-        )
-    } else {
-        access_flag(access).to_owned()
     }
 }
 
@@ -685,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn reveal_argument_follows_the_flag() {
+    fn reveal_argument_follows_the_setting() {
         let hidden = ToolRegistry::new(&options(AccessLevel::Read, None)).unwrap();
         let list = &hidden.get("list_secrets").unwrap().tool;
         assert!(
@@ -712,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_reasons_name_the_flag() {
+    fn unavailable_reasons_say_what_to_change() {
         let read = ToolRegistry::new(&options(AccessLevel::Read, None)).unwrap();
         let reason = read.unavailable_reason("create_pull_request").unwrap();
         assert!(reason.contains("`write` access"), "{reason}");
@@ -721,7 +721,7 @@ mod tests {
         assert!(reason.contains("`destructive` access"), "{reason}");
         assert!(read.unavailable_reason("get_repository").is_none());
 
-        // HTTP-сервер: уровень задают флаги запуска, а не профиль.
+        // HTTP-сервер: уровень задаёт файл настроек, а не профиль.
         let remote = ToolRegistry::new(&ServerOptions {
             local_machine: false,
             ..options(AccessLevel::Read, None)
@@ -729,17 +729,30 @@ mod tests {
         .unwrap();
         let reason = remote.unavailable_reason("create_pull_request").unwrap();
         assert!(
-            reason.contains("restart the server with --allow-write"),
+            reason.contains("allow `write` access in the HTTP config file of the server"),
             "{reason}"
         );
         assert!(!reason.contains("sourcecraft-mcp ui"), "{reason}");
         let reason = remote.unavailable_reason("delete_repository").unwrap();
-        assert!(reason.contains("--allow-destructive"), "{reason}");
+        assert!(reason.contains("`destructive` access"), "{reason}");
         assert!(read.unavailable_reason("no_such_tool").is_none());
 
         let issues = ToolRegistry::new(&options(AccessLevel::Read, Some(&["issues"]))).unwrap();
         let reason = issues.unavailable_reason("get_repository").unwrap();
         assert!(reason.contains("toolset `repository`"), "{reason}");
+        assert!(reason.contains("sourcecraft-mcp ui"), "{reason}");
+        assert!(reason.contains("`api_request`"), "{reason}");
+
+        // `all` — как без выбора наборов.
+        let all = ToolRegistry::new(&options(AccessLevel::Read, Some(&["all"]))).unwrap();
+        assert_eq!(all.enabled_toolsets(), None);
+        assert_eq!(all.len(), read.len());
+        let dynamic = ToolRegistry::new(&ServerOptions {
+            dynamic_toolsets: true,
+            ..options(AccessLevel::Read, Some(&["all"]))
+        })
+        .unwrap();
+        assert!(dynamic.get("get_repository").is_some());
     }
 
     #[test]

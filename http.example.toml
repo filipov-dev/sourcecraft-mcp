@@ -1,0 +1,21 @@
+# Пример настроек sourcecraft-mcp в HTTP-режиме для compose.yaml:
+#
+#   cp http.example.toml http.toml
+#   docker compose up --build -d
+#
+# Все поля необязательны, после изменения файла сервер нужно перезапустить.
+# Описание полей — docs/http.md. Токенов здесь нет: их передают агенты.
+
+# Внутри контейнера — все интерфейсы; compose.yaml публикует порт только на loopback.
+# Без Docker уберите эту строку: тогда сервер слушает только loopback.
+listen = "0.0.0.0:8765"
+
+# Имя сервиса — для других контейнеров сети (http://sourcecraft-mcp:8765/mcp). Имя, под
+# которым сервер виден за reverse proxy, тоже добавьте сюда.
+allowed_hosts = ["sourcecraft-mcp"]
+
+# Доступ: read, write или destructive.
+access = "read"
+
+# Наборы инструментов; без этого поля — все.
+# toolsets = ["issues", "repository-pullrequest"]

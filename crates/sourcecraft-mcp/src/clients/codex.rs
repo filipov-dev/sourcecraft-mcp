@@ -1,4 +1,4 @@
-//! Codex: запись `[mcp_servers.sourcecraft]` в `$CODEX_HOME/config.toml`.
+//! Codex: запись `[mcp_servers.<имя>]` в `$CODEX_HOME/config.toml`.
 //!
 //! Файл правится через `toml_edit`, чтобы сохранить комментарии, форматирование и чужие записи.
 
@@ -7,9 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value, value};
 
-use super::{SERVER_NAME, ServerSpec};
+use super::{ServerSpec, is_own_command};
 use crate::ui::Ui;
 
 /// Переменная окружения Codex с каталогом его конфигурации.
@@ -34,16 +34,23 @@ pub fn config_path(codex_home: &Path) -> PathBuf {
     codex_home.join("config.toml")
 }
 
-/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются; если
-/// `[mcp_servers.sourcecraft]` уже есть, таблица очищается и заполняется заново на том же месте
-/// (с теми же комментариями над заголовком). Возвращает имена ключей прежней записи.
-///
-/// Значения прежней записи не возвращаются и не показываются: в старой конфигурации в `env`
-/// мог лежать токен.
+/// Прежняя запись с тем же именем.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousEntry {
+    /// Имена ключей прежней записи. Значения не возвращаются и не показываются: в `env` мог
+    /// лежать токен.
+    pub keys: Vec<String>,
+    /// Запись запускала `sourcecraft-mcp`.
+    pub own: bool,
+}
+
+/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются. Если
+/// `[mcp_servers.<имя>]` уже есть, она остаётся на своём месте (с комментариями): у своей
+/// записи прочие ключи (`env`, таймауты, `enabled`) сохраняются, чужая заменяется целиком.
 pub fn apply_entry(
     doc: &mut DocumentMut,
     spec: &ServerSpec,
-) -> anyhow::Result<Option<Vec<String>>> {
+) -> anyhow::Result<Option<PreviousEntry>> {
     let servers = doc
         .entry("mcp_servers")
         .or_insert_with(|| {
@@ -55,30 +62,52 @@ pub fn apply_entry(
         .as_table_mut()
         .context("`mcp_servers` in the Codex config is not a table; edit it manually")?;
 
-    let mut args = Array::new();
-    for arg in &spec.args {
-        args.push(arg.as_str());
+    let args = Array::from_iter(spec.args.iter().map(String::as_str));
+    let Some(entry) = servers.get_mut(&spec.name) else {
+        servers.insert(&spec.name, Item::Table(new_entry(spec, args)));
+        return Ok(None);
+    };
+    // Своя запись может быть и таблицей, и строкой вида `sourcecraft = { … }`.
+    if let Some(table) = entry.as_table_like_mut()
+        && table
+            .get("command")
+            .and_then(Item::as_str)
+            .is_some_and(is_own_command)
+    {
+        let keys = table.iter().map(|(key, _)| key.to_owned()).collect();
+        set_value(table, "command", spec.command.as_str().into());
+        set_value(table, "args", args.into());
+        return Ok(Some(PreviousEntry { keys, own: true }));
     }
-
-    let previous = match servers.get_mut(SERVER_NAME) {
-        Some(Item::Table(table)) => {
-            let previous = table.iter().map(|(key, _)| key.to_owned()).collect();
+    let keys = match entry {
+        Item::Table(table) => {
+            let keys = table.iter().map(|(key, _)| key.to_owned()).collect();
             table.clear();
             table.insert("command", value(spec.command.as_str()));
             table.insert("args", value(args));
-            Some(previous)
+            keys
         }
-        Some(other) => {
-            let previous = vec![format!("<{}>", other.type_name())];
+        other => {
+            let keys = vec![format!("<{}>", other.type_name())];
             *other = Item::Table(new_entry(spec, args));
-            Some(previous)
-        }
-        None => {
-            servers.insert(SERVER_NAME, Item::Table(new_entry(spec, args)));
-            None
+            keys
         }
     };
-    Ok(previous)
+    Ok(Some(PreviousEntry { keys, own: false }))
+}
+
+/// Меняет значение ключа, сохраняя пробелы и комментарий вокруг него.
+fn set_value(table: &mut dyn TableLike, key: &str, mut new: Value) {
+    if let Some(old) = table.get(key).and_then(Item::as_value) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    match table.get_mut(key) {
+        // Замена на месте не трогает комментарий над ключом.
+        Some(item) => *item = Item::Value(new),
+        None => {
+            table.insert(key, Item::Value(new));
+        }
+    }
 }
 
 fn new_entry(spec: &ServerSpec, args: Array) -> Table {
@@ -119,10 +148,16 @@ pub fn register(
         render_entry(spec)?.trim_end()
     );
     if let Some(previous) = &previous {
-        message.push_str(&format!(
-            "\n\nIt replaces the existing `{SERVER_NAME}` entry (keys: {}).",
-            previous.join(", ")
-        ));
+        let name = &spec.name;
+        let keys = previous.keys.join(", ");
+        message.push_str(&if previous.own {
+            format!(
+                "\n\nIt updates `command` and `args` of the existing `{name}` entry (keys: \
+                 {keys}) and keeps the rest."
+            )
+        } else {
+            format!("\n\nIt replaces the existing `{name}` entry of another server (keys: {keys}).")
+        });
     }
     ui.say(&message);
     if !yes && !ui.confirm("Write the Codex config?")? {
@@ -158,6 +193,7 @@ mod tests {
 
     fn spec() -> ServerSpec {
         ServerSpec {
+            name: "sourcecraft".into(),
             command: "/usr/local/bin/sourcecraft-mcp".into(),
             args: vec!["serve".into(), "--profile".into(), "codex".into()],
         }
@@ -203,10 +239,11 @@ model = "gpt-5-mini"
     }
 
     #[test]
-    fn replaces_entry_and_preserves_everything_else() {
+    fn replaces_a_foreign_entry_and_preserves_everything_else() {
         let mut doc: DocumentMut = EXISTING.parse().unwrap();
         let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
-        assert_eq!(previous, ["url", "env"]);
+        assert_eq!(previous.keys, ["url", "env"]);
+        assert!(!previous.own);
 
         let text = doc.to_string();
         assert_eq!(
@@ -227,6 +264,51 @@ args = ["serve", "--profile", "codex"]
 model = "gpt-5-mini"
 "#
         );
+    }
+
+    /// У своей записи меняются только `command` и `args`: окружение, таймауты, комментарии и
+    /// порядок остаются, в какой бы форме TOML запись ни была.
+    #[test]
+    fn updates_an_own_entry_in_place() {
+        let before = r#"# our server
+[mcp_servers.sourcecraft]
+# path
+command = "/old/sourcecraft-mcp" # installed by hand
+startup_timeout_sec = 30
+args = ["serve", "--profile", "codex", "--allow-write"] # flags
+enabled = false
+
+[mcp_servers.sourcecraft.env]
+SOURCECRAFT_MCP_LOG = "debug" # more logs
+"#;
+        let mut doc: DocumentMut = before.parse().unwrap();
+        let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
+        assert!(previous.own);
+        assert_eq!(
+            previous.keys,
+            ["command", "startup_timeout_sec", "args", "enabled", "env"]
+        );
+        assert_eq!(
+            doc.to_string(),
+            before
+                .replace("/old/", "/usr/local/bin/")
+                .replace(", \"--allow-write\"", "")
+        );
+
+        let mut doc: DocumentMut =
+            "[mcp_servers]\nsourcecraft = { command = 'C:\\x\\sourcecraft-mcp.exe', \
+             env = { A = \"b\" } }\n"
+                .parse()
+                .unwrap();
+        assert!(apply_entry(&mut doc, &spec()).unwrap().unwrap().own);
+        let parsed: DocumentMut = doc.to_string().parse().unwrap();
+        let entry = &parsed["mcp_servers"]["sourcecraft"];
+        assert_eq!(
+            entry["command"].as_str(),
+            Some("/usr/local/bin/sourcecraft-mcp")
+        );
+        assert_eq!(entry["args"].as_array().unwrap().len(), 3);
+        assert_eq!(entry["env"]["A"].as_str(), Some("b"));
     }
 
     #[test]
@@ -264,7 +346,12 @@ model = "gpt-5-mini"
             EXISTING
         );
         let text = ui.text();
-        assert!(text.contains("replaces the existing `sourcecraft` entry (keys: url, env)"));
+        assert!(
+            text.contains(
+                "replaces the existing `sourcecraft` entry of another server (keys: url, env)"
+            ),
+            "{text}"
+        );
         // Значения прежней записи (в том числе `env`) не показываются.
         assert!(!text.contains("old-secret-value"), "{text}");
     }

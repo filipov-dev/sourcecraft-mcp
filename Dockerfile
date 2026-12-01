@@ -1,10 +1,13 @@
-# sourcecraft-mcp в HTTP-режиме (serve --http).
+# sourcecraft-mcp в HTTP-режиме (serve --http-config).
 #
 #   docker build -t sourcecraft-mcp .
 #   docker run --rm -p 127.0.0.1:8765:8765 sourcecraft-mcp
 #
 # Токен SourceCraft в образ не попадает: каждый агент передаёт свой в заголовке
-# Authorization каждого запроса. Подробности — docs/http.md.
+# Authorization каждого запроса.
+# Настройки — в /etc/sourcecraft-mcp/http.toml: в образе только чтение на порту 8765,
+# свой файл монтируется вместо него
+# (-v "$PWD/http.toml:/etc/sourcecraft-mcp/http.toml:ro"). Подробности — docs/http.md.
 #
 # Бинарник собирается в Alpine статически (musl, без libdbus и OpenSSL), как бинарники
 # релизов. Итоговый образ — минимальный alpine: из пакетов только корневые сертификаты
@@ -46,8 +49,9 @@ RUN apk add --no-cache ca-certificates \
 
 COPY --from=build /usr/local/bin/sourcecraft-mcp /usr/local/bin/sourcecraft-mcp
 RUN /usr/local/bin/sourcecraft-mcp --version
-
-ENV SOURCECRAFT_MCP_LOG=warn
+COPY docker/http.toml /etc/sourcecraft-mcp/http.toml
+# Файл читает непривилегированный пользователь.
+RUN chmod -R a+rX /etc/sourcecraft-mcp
 
 # Непривилегированный пользователь; файлов сервер не пишет, образ можно запускать read-only.
 USER 10001:10001
@@ -57,6 +61,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD wget -q -O /dev/null http://127.0.0.1:8765/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/sourcecraft-mcp"]
-# Внутри контейнера слушаем все интерфейсы; на хосте публикуйте порт только на loopback
-# (-p 127.0.0.1:8765:8765) или за TLS reverse proxy.
-CMD ["serve", "--http", "--listen", "0.0.0.0:8765"]
+# Внутри контейнера сервер слушает все интерфейсы; на хосте публикуйте порт только на
+# loopback (-p 127.0.0.1:8765:8765) или за TLS reverse proxy.
+CMD ["serve", "--http-config", "/etc/sourcecraft-mcp/http.toml"]

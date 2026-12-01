@@ -1,5 +1,6 @@
 # Пример запуска sourcecraft-mcp в HTTP-режиме (docs/http.md).
 #
+#   cp http.example.toml http.toml
 #   docker compose up --build -d
 #   curl http://127.0.0.1:8765/health
 #
@@ -9,15 +10,19 @@ services:
   sourcecraft-mcp:
     build: .
     image: sourcecraft-mcp:local
-    # Флаги serve: уровень доступа, наборы инструментов и т. п. добавляйте сюда,
-    # например --allow-write или --toolsets issues,pull-requests.
-    command: ["serve", "--http", "--listen", "0.0.0.0:8765"]
+    # Настройки сервера: доступ, наборы инструментов и остальное.
+    volumes:
+      - type: bind
+        source: ./http.toml
+        target: /etc/sourcecraft-mcp/http.toml
+        read_only: true
+        # Без http.toml — ошибка, а не пустой каталог вместо файла.
+        bind:
+          create_host_path: false
     ports:
       # Только loopback хоста. Для доступа с других машин поставьте перед сервером
-      # reverse proxy с TLS и добавьте его имя через --allowed-host.
+      # reverse proxy с TLS и добавьте его имя в allowed_hosts файла http.toml.
       - "127.0.0.1:8765:8765"
-    environment:
-      SOURCECRAFT_MCP_LOG: warn
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

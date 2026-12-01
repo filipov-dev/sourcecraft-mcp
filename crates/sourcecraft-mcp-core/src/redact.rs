@@ -97,8 +97,9 @@ impl Redactions {
                  `reveal_values: true`; never copy revealed values into files, commands or \
                  messages."
             } else {
-                "This server does not reveal secret values (the user can allow it by starting \
-                 the server with --allow-secret-values)."
+                "This server does not reveal secret values (the user can change it in \
+                 `sourcecraft-mcp ui`; in HTTP mode: `allow_secret_values` in the HTTP config \
+                 file of the server)."
             };
             lines.push(format!(
                 "[{what} {reveal} To use a secret without seeing it, refer to it by its key \
@@ -496,7 +497,8 @@ mod tests {
         assert!(redactions.credential_fields.is_empty());
         let note = redactions.note(false).unwrap();
         assert!(note.contains("1 value(s)"), "{note}");
-        assert!(note.contains("--allow-secret-values"), "{note}");
+        assert!(note.contains("sourcecraft-mcp ui"), "{note}");
+        assert!(note.contains("HTTP config file"), "{note}");
         assert!(redactions.note(true).unwrap().contains("reveal_values"));
     }
 

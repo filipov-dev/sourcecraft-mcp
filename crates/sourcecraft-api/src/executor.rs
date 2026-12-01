@@ -165,7 +165,8 @@ impl fmt::Debug for ApiClient {
 
 impl ApiClient {
     pub fn new(config: ClientConfig) -> Result<Self, ApiError> {
-        check_base_url(&config.base_url)?;
+        check_base_url(&config.base_url)
+            .map_err(|err| ApiError::InvalidConfig(format!("base_url: {err}")))?;
         let auth = config.token.as_ref().map(auth_header).transpose()?;
 
         let mut headers = HeaderMap::new();
@@ -447,32 +448,24 @@ fn to_method(method: HttpMethod) -> Method {
     }
 }
 
-fn check_base_url(base: &url::Url) -> Result<(), ApiError> {
+/// Проверяет адрес API: туда уходит токен. Текст ошибки самого адреса не содержит (в нём
+/// могут быть логин и пароль) и показывается пользователю.
+pub fn check_base_url(base: &url::Url) -> Result<(), &'static str> {
     if base.cannot_be_a_base() || base.host().is_none() {
-        return Err(ApiError::InvalidConfig(format!(
-            "base_url `{base}` не является адресом HTTP API"
-        )));
+        return Err("not an HTTP API address");
     }
     if !base.username().is_empty() || base.password().is_some() {
-        return Err(ApiError::InvalidConfig(
-            "base_url не должен содержать логин или пароль".into(),
-        ));
+        return Err("a user name or a password in the address is not allowed");
     }
     if base.query().is_some() || base.fragment().is_some() {
-        return Err(ApiError::InvalidConfig(
-            "base_url не должен содержать query или fragment".into(),
-        ));
+        return Err("a query or a fragment in the address is not allowed");
     }
     match base.scheme() {
         "https" => Ok(()),
         // Без TLS токен ушёл бы открытым текстом, поэтому http — только для локальных адресов.
         "http" if is_loopback(base) => Ok(()),
-        "http" => Err(ApiError::InvalidConfig(
-            "http допускается только для localhost; используйте https".into(),
-        )),
-        other => Err(ApiError::InvalidConfig(format!(
-            "схема `{other}` не поддерживается"
-        ))),
+        "http" => Err("http is allowed only for localhost; use https"),
+        _ => Err("only https addresses are supported"),
     }
 }
 

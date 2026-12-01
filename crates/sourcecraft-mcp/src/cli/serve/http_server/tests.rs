@@ -27,6 +27,15 @@ impl Drop for TestServer {
 }
 
 async fn start(api: &MockServer, max_access: AccessLevel, origins: &[&str]) -> TestServer {
+    start_with_limit(api, max_access, origins, DEFAULT_MAX_REQUEST_BYTES).await
+}
+
+async fn start_with_limit(
+    api: &MockServer,
+    max_access: AccessLevel,
+    origins: &[&str],
+    max_request_bytes: usize,
+) -> TestServer {
     let client = ApiClient::new(ClientConfig {
         base_url: api.uri().parse().unwrap(),
         token: None,
@@ -50,6 +59,7 @@ async fn start(api: &MockServer, max_access: AccessLevel, origins: &[&str]) -> T
     let options = HttpOptions {
         allowed_hosts: allowed_hosts(addr, &[]),
         allowed_origins: origins.iter().map(|o| (*o).to_owned()).collect(),
+        max_request_bytes,
     };
     let cancel = CancellationToken::new();
     let app = router(server, &options, cancel.clone());
@@ -263,7 +273,7 @@ async fn initialize_and_tools_have_no_local_machine_features() {
     assert_eq!(status, 200, "{body}");
     let init: Value = serde_json::from_str(&body).unwrap();
     let instructions = init["result"]["instructions"].as_str().unwrap();
-    for absent in ["secret exec", "secret write", "secret get", "--allow-path"] {
+    for absent in ["secret exec", "secret write", "secret get", "Local files"] {
         assert!(!instructions.contains(absent), "{absent}");
     }
     assert!(instructions.contains("HTTP mode"));
@@ -430,4 +440,19 @@ fn allowed_hosts_include_specific_listen_address() {
     assert_eq!(any, ["localhost", "127.0.0.1", "::1", "mcp.example.com"]);
     let specific = allowed_hosts("10.0.0.5:8765".parse().unwrap(), &[" ".into()]);
     assert_eq!(specific, ["localhost", "127.0.0.1", "::1", "10.0.0.5"]);
+}
+
+#[tokio::test]
+async fn request_body_is_limited() {
+    let api = MockServer::start().await;
+    let server = start_with_limit(&api, AccessLevel::Read, &[], 1024).await;
+    let big = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "get_repository", "arguments": {"repo_id": "x".repeat(4096)}}
+    });
+    let (status, _) = server.rpc("fake-token", &big).await;
+    assert_eq!(status, 413);
+    assert!(api.received_requests().await.unwrap_or_default().is_empty());
 }

@@ -1,17 +1,18 @@
-//! `sourcecraft-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http`).
+//! `sourcecraft-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http-config`).
 //!
 //! stdio: stdout занят протоколом MCP, всё остальное (логи, ошибки запуска) — только в stderr.
-//! Токен берётся только из системного хранилища по профилю. Права (уровень доступа и
-//! каталоги `allow_path`) — из настроек профиля; флаги командной строки их только сужают, а
-//! на macOS права сверх чтения ещё и должны быть одобрены владельцем ([`mcp_kit::approval`]).
-//! Сборка сервера ([`Setup`]) общая со `call` и `ui`.
+//! Параметр один — профиль. Токен берётся из системного хранилища по профилю, остальное —
+//! настройки профиля, которые меняет `sourcecraft-mcp ui`. Права, раскрытие значений
+//! секретов, источник `keychain://` и адрес API на macOS действуют, только если их одобрил
+//! владелец ([`mcp_kit::approval`]). Сборка сервера ([`Setup`]) общая со `call` и `ui`,
+//! проверка настроек ([`check_config`]) — с `ui` и `auth status`.
 //!
-//! HTTP ([`http_server`]): профилей и хранилища нет, токен приходит в заголовке
-//! `Authorization` каждого запроса агента и нигде не сохраняется. Локальные файлы выключены.
-//! Уровень доступа задают флаги `--allow-write` и `--allow-destructive`, как и раньше:
-//! одобрение на macOS защищает токен из хранилища этой машины от агента, который правит
-//! регистрацию или `profiles.toml`, а у HTTP-сервера своего токена нет — токен приносит сам
-//! клиент, и с ним можно обратиться к API и в обход сервера.
+//! HTTP ([`http_server`]): все настройки — в одном файле ([`mcp_kit::http`]). Профилей и
+//! хранилища нет, токен приходит в заголовке `Authorization` каждого запроса агента и нигде
+//! не сохраняется, локальные файлы выключены. Одобрения здесь тоже нет: оно защищает токен
+//! из хранилища этой машины от агента, который правит `profiles.toml`, а у HTTP-сервера
+//! своего токена нет — токен приносит сам клиент, и с ним можно обратиться к API и в обход
+//! сервера.
 
 mod http_server;
 
@@ -20,167 +21,125 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow};
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalState, ApprovalStore, Resolved};
-use mcp_kit::{AccessRequest, ProfileAccess};
+use mcp_kit::ProfileConfig;
+use mcp_kit::approval::{self, ApprovalState, ApprovalStore};
+use mcp_kit::http::{HttpConfig, HttpSpec};
+use mcp_kit::settings::Limits;
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
-use sourcecraft_api::AccessLevel;
+use serde::Deserialize;
 use sourcecraft_api::auth::{KeyringStore, TokenStore};
 use sourcecraft_api::executor::{ApiClient, ClientConfig};
-use sourcecraft_api::keychain::SystemKeychain;
+use sourcecraft_api::keychain::{Keychain, SystemKeychain};
+use sourcecraft_api::{AccessLevel, ApiToken};
 use sourcecraft_mcp_core::{
-    FilePolicy, JqRunner, ServerOptions, SourceCraftServer, normalize_toolsets,
+    FilePolicy, JqRunner, ServerOptions, SourceCraftServer, ToolRegistry, normalize_toolsets,
 };
+use tracing_subscriber::EnvFilter;
 use url::Url;
 
-use crate::base_url::{BASE_URL_ENV, resolve_base_url};
+use crate::base_url::{self, ProfileUrl};
 use crate::cli::{jq_worker, tools};
 use crate::clients::EXE_STEM;
 use crate::profiles::{
-    ProfileRepo, ProfileSettings, access_level, explain_load_error, validate_profile_name,
+    BASE_URL, DEFAULT_PROFILE, KEYCHAIN_SOURCE, ProfileRepo, ProfileSettings, SECRET_VALUES,
+    load_token,
 };
 
-pub use crate::profiles::DEFAULT_PROFILE;
-
-/// Таймаут запроса к API по умолчанию, секунды.
-pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
-/// Лимит тела ответа, возвращаемого агенту, по умолчанию: 256 KiB.
-pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
+/// Переменная с фильтром логов; действует, если он не задан в настройках.
+pub const LOG_ENV: &str = "SOURCECRAFT_MCP_LOG";
+/// Фильтр логов, если его не задают ни настройки, ни [`LOG_ENV`], ни `RUST_LOG`.
+pub const DEFAULT_LOG_LEVEL: &str = "warn";
 
 #[derive(Debug, Args)]
 #[command(after_help = "\
-Access: the access level and the extra directories for local files (allow_path) are settings \
-of the profile; change them with `sourcecraft-mcp ui`. --allow-write, --allow-destructive and \
---allow-path can only narrow them: asking for more than the profile allows is an error. On \
-macOS, access above read-only takes effect only after the owner approved it on this Mac \
-(`sourcecraft-mcp ui` asks for Touch ID or the macOS password); without the approval the server \
-runs read-only and says so in stderr. --allow-destructive implies --allow-write. Without any \
-settings the server is read-only.
+Over stdio (the default) the server takes the token of the profile from the system keychain \
+(store it with `sourcecraft-mcp auth login` or `sourcecraft-mcp connect`) and the settings of \
+the profile from profiles.toml. The settings are changed only in `sourcecraft-mcp ui` and take \
+effect after the MCP client restarts; `sourcecraft-mcp auth status` shows them.
 
-Toolsets: flags given on the command line win; without them the settings saved for the profile \
-are used, otherwise all toolsets (see `sourcecraft-mcp toolsets`).
+Access: a new profile is read-only. The access level, the extra directories for local files, \
+showing secret values, keychain sources and the API address are protected: on macOS they take \
+effect only after the owner approved them on this Mac (`ui` asks for Touch ID or the macOS \
+password). Without the approval the server runs read-only, talks to the standard API address \
+and says so in stderr. Tools above the access level are not registered.
 
-Dynamic toolsets: with --dynamic-toolsets the server starts with only `api_search`, \
-`api_request`, `list_toolsets`, `enable_toolset` and `disable_toolset` (plus the toolsets given \
-with --toolsets and the custom tools, which belong to no toolset); the agent enables toolsets on demand and the client is notified that the tool \
-list changed. Use it with clients that load all tool descriptions up front and reload the tool \
-list on `notifications/tools/list_changed`. Not available in HTTP mode, which keeps no sessions.
+Toolsets: without a choice in the profile all toolsets are enabled (see `sourcecraft-mcp \
+toolsets`). With toolsets on demand the server starts with only `api_search`, `api_request`, \
+`list_toolsets`, `enable_toolset` and `disable_toolset`, plus the toolsets chosen in the profile \
+and the custom tools; the agent enables toolsets and the client is notified that the tool list \
+changed. Use it with clients that load all tool descriptions up front.
 
 Secrets: repository secret values and fields that look like credentials are replaced with \
-\"[redacted]\" in every tool response. --allow-secret-values (or the profile setting) lets a \
-call ask for secret values explicitly.
+\"[redacted]\" in every tool response. If the profile allows it, a call can ask for secret \
+values explicitly.
 
-Custom tools: tools defined in ~/.config/sourcecraft-mcp/tools.toml are registered when the file exists; files from other places (for example, a project repository) only with --tools-file. Validate them with `sourcecraft-mcp tools check`.
+Keychain: `secret_copy` copies repository secrets. If the profile allows it, it can also read \
+items of this machine's system keychain (`keychain://<service>/<account>`) and upload them to a \
+repository; items with sourcecraft-mcp tokens are never readable.
 
-Keychain: `secret_copy` copies repository secrets only. --allow-keychain-source also lets it \
-read items of this machine's system keychain (`keychain://<service>/<account>`) and upload them \
-to a repository; items with sourcecraft-mcp tokens are never readable. Not available in HTTP mode.
+Custom tools: tools defined in ~/.config/sourcecraft-mcp/tools.toml are registered when the \
+file exists; files from other places (for example, a project repository) only when they are \
+added to the profile. Check them with `sourcecraft-mcp tools check`.
 
 Local files: file arguments of tools must be inside the server's working directory (unless it is \
 the filesystem root or the home directory), the system temp directory, or an extra directory of \
-the profile (allow_path).
+the profile.
 
-In stdio mode the token is read only from the system keychain; store it with \
-`sourcecraft-mcp auth login` or `sourcecraft-mcp connect`.
+Logs go to stderr (stdout carries the MCP protocol). The filter comes from the settings, \
+otherwise from SOURCECRAFT_MCP_LOG, otherwise from RUST_LOG, otherwise it is `warn`.
 
-HTTP mode (--http): the server listens on --listen (default 127.0.0.1:8765) and serves MCP at \
-/mcp (Streamable HTTP, stateless) and a health check at /health. There are no profiles and no \
-stored tokens: every request must carry the agent's SourceCraft token in an \
-`Authorization: Bearer <token>` header, which the server forwards to the SourceCraft API only. \
-Access level, toolsets and secret flags come from the command line only: --allow-write and \
---allow-destructive enable write and delete tools, and there is no approval on macOS (the \
-server keeps no token of its own; the token's roles limit the access). Local files are \
-disabled. Browser requests are rejected unless their Origin is allowed with --allowed-origin; \
-the Host header must be a loopback name, the --listen address or an --allowed-host. Outside \
-loopback, put the server behind a TLS reverse proxy.")]
+Over HTTP (--http-config) all the settings are in one TOML file. Every field is optional:
+  listen = \"127.0.0.1:8765\"            # MCP is at /mcp, the health check at /health
+  allowed_hosts = [\"mcp.example.com\"]  # Host values besides loopback and the listen address
+  allowed_origins = []                 # browser Origins; requests without Origin are allowed
+  access = \"read\"                      # read, write or destructive
+  toolsets = [\"issues\", \"repository-pullrequest\"]  # or [\"all\"], the default
+  tools_file = [\"/etc/sourcecraft-mcp/tools.toml\"]  # custom tools
+  allow_secret_values = false
+  base_url = \"https://api.sourcecraft.tech\"
+  timeout = 60                         # seconds per API request
+  max_response_bytes = 262144
+  max_request_bytes = 4194304
+  log_level = \"warn\"
+There are no profiles, no stored tokens and no approval: every request must carry the agent's \
+SourceCraft token in `Authorization: Bearer <token>`, which the server forwards only to the API \
+address; the roles of the token limit the access. Local files, keychain sources and toolsets on \
+demand are not available. Outside loopback, put the server behind a TLS reverse proxy.")]
 pub struct ServeArgs {
-    /// Token profile stored in the system keychain [default: default].
-    #[arg(long, conflicts_with = "http")]
+    /// Profile with the token and the settings of the server [default: default].
+    #[arg(long, conflicts_with = "http_config")]
     pub profile: Option<String>,
-    /// Limit the access to write (the profile must allow it). With --http: register tools
-    /// that create or modify data.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Limit the access to destructive (the profile must allow it; implies --allow-write).
-    /// With --http: register tools that delete data.
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable (see `sourcecraft-mcp toolsets`). With
-    /// --dynamic-toolsets: the toolsets enabled at start.
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Load toolsets on demand: start with only the search, request and toolset tools, and let
-    /// the agent enable toolsets with `enable_toolset`. Not available with --http.
-    #[arg(long, conflicts_with = "http")]
-    pub dynamic_toolsets: bool,
-    /// Let tools show repository secret values when a call explicitly asks for them
-    /// (`reveal_values: true`). Without it, secret values are always hidden.
-    #[arg(long)]
-    pub allow_secret_values: bool,
-    /// Let `secret_copy` read items of the system keychain (`keychain://<service>/<account>`)
-    /// and upload them to repository secrets. Off by default: it moves local data to SourceCraft.
-    /// Not available with --http.
-    #[arg(long, conflicts_with = "http")]
-    pub allow_keychain_source: bool,
-    /// Limit the extra directories of the profile to this one (it must be inside a directory
-    /// of the profile). Repeatable.
-    #[arg(long, value_name = "DIR", conflicts_with = "http")]
-    pub allow_path: Vec<PathBuf>,
-    /// SourceCraft API URL [default: $SOURCECRAFT_BASE_URL or https://api.sourcecraft.tech].
-    #[arg(long, value_name = "URL")]
-    pub base_url: Option<String>,
-    /// Timeout of one API request, in seconds.
-    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECS)]
-    pub timeout: u64,
-    /// Maximum size of an API response returned to the agent; larger responses are truncated.
-    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
-    pub max_response_bytes: usize,
-    /// Additional custom tools file (same format as ~/.config/sourcecraft-mcp/tools.toml).
-    /// Repeatable.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
-    /// Serve MCP over HTTP instead of stdio; each request carries the agent's token.
-    #[arg(long)]
-    pub http: bool,
-    /// Address and port to listen on in HTTP mode [default: 127.0.0.1:8765].
-    #[arg(long, value_name = "IP:PORT", requires = "http")]
-    pub listen: Option<SocketAddr>,
-    /// Extra allowed Host header value (name or name:port) in HTTP mode. Repeatable.
-    #[arg(long, value_name = "HOST", requires = "http")]
-    pub allowed_host: Vec<String>,
-    /// Browser Origin allowed in HTTP mode (e.g. http://localhost:6274). Repeatable.
-    /// Requests without an Origin header are always allowed.
-    #[arg(long, value_name = "ORIGIN", requires = "http")]
-    pub allowed_origin: Vec<String>,
+    /// Serve MCP over HTTP instead of stdio, with the settings from this TOML file.
+    #[arg(long, value_name = "FILE")]
+    pub http_config: Option<PathBuf>,
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
-    if args.http {
-        // Сначала проверяем аргументы, чтобы не начинать работу зря.
-        let (base_url, cli_toolsets) = check_args(&args)?;
-        return run_http(&args, base_url, cli_toolsets).await;
+    match &args.http_config {
+        Some(path) => run_http(path).await,
+        None => run_stdio(args.profile.as_deref().unwrap_or(DEFAULT_PROFILE)).await,
     }
-    let repo = ProfileRepo::open_default()?;
-    let approvals = approval::platform_store(EXE_STEM);
-    let setup = Setup::load(&args, &KeyringStore, &repo, approvals.as_deref())?;
-    if let Some(warning) = &setup.warning {
-        eprintln!("{EXE_STEM}: {warning}");
-    }
+}
+
+async fn run_stdio(profile: &str) -> anyhow::Result<()> {
+    let setup = Setup::start(profile, Caller::Agent)?;
     tracing::info!(
-        profile = %setup.options.profile.as_deref().unwrap_or_default(),
+        profile,
         access = ?setup.options.max_access,
         toolsets = ?setup.options.toolsets,
         dynamic_toolsets = setup.options.dynamic_toolsets,
         allow_secret_values = setup.options.allow_secret_values,
         allow_keychain_source = setup.options.keychain_source.is_some(),
+        base_url = %setup.config.base_url,
         roots = %setup.files.describe_roots(),
         custom_tools = setup.options.custom_tools.len(),
         "запуск MCP-сервера SourceCraft"
     );
-    let server = setup.server()?;
-    let running = server
+    let running = setup
+        .server()?
         .serve(stdio())
         .await
         .context("MCP initialization over stdio failed")?;
@@ -188,19 +147,109 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Проверка аргументов, общих для stdio и HTTP, до обращения к профилю и keychain.
-/// Возвращает адрес API и наборы из `--toolsets`.
-fn check_args(args: &ServeArgs) -> anyhow::Result<(Url, Vec<String>)> {
-    if args.timeout == 0 {
-        bail!("--timeout must be greater than 0");
+async fn run_http(path: &Path) -> anyhow::Result<()> {
+    let config = HttpConfig::load(path, &HTTP_SPEC)?;
+    init_logging(config.config.limits.log_level.as_deref())?;
+    let setup = HttpSetup::new(config)?;
+    tracing::info!(
+        access = ?setup.options.max_access,
+        toolsets = ?setup.options.toolsets,
+        allow_secret_values = setup.options.allow_secret_values,
+        base_url = %setup.config.base_url,
+        custom_tools = setup.options.custom_tools.len(),
+        "настройки MCP-сервера SourceCraft (HTTP)"
+    );
+    let listen = setup.listen;
+    let (server, http) = setup.server()?;
+    http_server::run(server, listen, http).await
+}
+
+/// Фильтр логов: из настроек, иначе [`LOG_ENV`], иначе `RUST_LOG`, иначе
+/// [`DEFAULT_LOG_LEVEL`].
+fn log_filter(level: Option<&str>) -> anyhow::Result<EnvFilter> {
+    match level {
+        Some(level) => {
+            EnvFilter::try_new(level).map_err(|err| anyhow!("invalid `log_level` `{level}`: {err}"))
+        }
+        None => Ok(EnvFilter::try_from_env(LOG_ENV)
+            .or_else(|_| EnvFilter::try_from_default_env())
+            .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_LEVEL))),
     }
-    if args.max_response_bytes == 0 {
-        bail!("--max-response-bytes must be greater than 0");
+}
+
+/// Логи — только в stderr: stdout занят протоколом MCP. `level` — фильтр из настроек.
+pub fn init_logging(level: Option<&str>) -> anyhow::Result<()> {
+    // Повторная инициализация (тесты) не ошибка: остаётся первый подписчик.
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(log_filter(level)?)
+        .try_init();
+    Ok(())
+}
+
+/// Настройки ядра, общие для stdio и HTTP. `user_tools` — файл пользователя `tools.toml`
+/// (только stdio).
+fn server_options(
+    config: &ProfileConfig,
+    user_tools: Option<&Path>,
+) -> anyhow::Result<ServerOptions> {
+    Ok(ServerOptions {
+        max_access: api_level(config.access.level),
+        toolsets: selected_toolsets(&config.toolsets)?,
+        dynamic_toolsets: config.dynamic_toolsets,
+        allow_secret_values: config.access.switch(SECRET_VALUES),
+        custom_tools: tools::load(user_tools, &config.tools_file)?,
+        ..ServerOptions::default()
+    })
+}
+
+/// Выбранные наборы; ничего не выбрано — все (`None`).
+fn selected_toolsets(toolsets: &[String]) -> anyhow::Result<Option<Vec<String>>> {
+    let toolsets = normalize_toolsets(toolsets).map_err(|err| anyhow!(err))?;
+    Ok((!toolsets.is_empty()).then_some(toolsets))
+}
+
+/// Настройки ядра stdio-сервера. Здесь все проверки, от которых зависит запуск, кроме прав,
+/// адреса API и токена: файл профилей могли изменить руками.
+pub fn local_options(config: &ProfileConfig, repo: &ProfileRepo) -> anyhow::Result<ServerOptions> {
+    config.validate().map_err(|err| anyhow!(err))?;
+    log_filter(config.limits.log_level.as_deref())?;
+    server_options(config, Some(&tools::user_tools_file(repo)))
+}
+
+/// Проверяет настройки профиля так же, как запуск сервера. Без токена, сети и одобрения.
+/// Возвращает настройки ядра (без jq, профиля и хранилища).
+pub fn check_config(config: &ProfileConfig, repo: &ProfileRepo) -> anyhow::Result<ServerOptions> {
+    base_url::parse(config.access.text(BASE_URL))?;
+    let access = config.access.canonicalized()?;
+    FilePolicy::new(&access.allow_path).map_err(|err| anyhow!(err))?;
+    let options = local_options(config, repo)?;
+    ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
+    Ok(options)
+}
+
+/// Настройки клиента API.
+fn client_config(base_url: Url, token: Option<ApiToken>, limits: &Limits) -> ClientConfig {
+    ClientConfig {
+        base_url,
+        token,
+        timeout: Duration::from_secs(limits.timeout_secs()),
+        max_response_bytes: limits.response_bytes(),
     }
-    let from_env = std::env::var(BASE_URL_ENV).ok();
-    let base_url = resolve_base_url(args.base_url.as_deref(), from_env.as_deref())?;
-    let cli_toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-    Ok((base_url, cli_toolsets))
+}
+
+fn api_client(config: ClientConfig) -> anyhow::Result<ApiClient> {
+    ApiClient::new(config).map_err(|err| anyhow!("cannot create the SourceCraft API client: {err}"))
+}
+
+/// Кто вызывает инструменты: от этого зависят наборы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// MCP-клиент (`serve`): наборы как в профиле, в том числе по запросу.
+    Agent,
+    /// Человек (`call`, `ui`): включать наборы по запросу некому
+    /// ([`ProfileConfig::console_toolsets`]).
+    Console,
 }
 
 /// Всё, из чего собирается stdio-сервер профиля: настройки ядра, политика файлов, клиент API
@@ -209,121 +258,98 @@ pub struct Setup {
     pub options: ServerOptions,
     pub files: FilePolicy,
     pub config: ClientConfig,
-    /// Предупреждение для stderr: права профиля урезаны до одобренных (macOS).
-    pub warning: Option<String>,
+    /// Предупреждения для stderr: права профиля урезаны до одобренных, адрес API не
+    /// действует (macOS).
+    pub warnings: Vec<String>,
 }
 
 impl Setup {
-    /// Читает профиль из `repo`, одобренные права — из `approvals`, токен — из `store` и
-    /// собирает настройки сервера. Токен читается последним: при ошибке в аргументах,
-    /// правах или файлах инструментов keychain не трогается.
+    /// Начало `serve` и `call`: настройки профиля, логи по ним, сборка сервера и
+    /// предупреждения в stderr.
+    pub fn start(profile: &str, caller: Caller) -> anyhow::Result<Self> {
+        let repo = ProfileRepo::open_default()?;
+        let settings = repo.settings(profile)?;
+        init_logging(settings.log_level.as_deref()).with_context(|| settings_error(profile))?;
+        let approvals = approval::platform_store(EXE_STEM);
+        let setup = Self::load(
+            profile,
+            &settings,
+            caller,
+            &KeyringStore,
+            &repo,
+            approvals.as_deref(),
+        )?;
+        for warning in &setup.warnings {
+            eprintln!("{EXE_STEM}: {warning}");
+        }
+        Ok(setup)
+    }
+
+    /// Собирает сервер профиля `profile` с настройками `settings`: одобренные права — из
+    /// `approvals` (`None` — платформа без одобрения), токен — из `store`. Токен читается
+    /// последним: при ошибке в настройках хранилище не трогается.
     pub fn load(
-        args: &ServeArgs,
+        profile: &str,
+        settings: &ProfileSettings,
+        caller: Caller,
         store: &dyn TokenStore,
         repo: &ProfileRepo,
         approvals: Option<&dyn ApprovalStore>,
     ) -> anyhow::Result<Self> {
-        if args.http {
-            bail!("HTTP mode has no profiles");
+        let invalid = || settings_error(profile);
+        let mut config = settings.config();
+        let address = ProfileUrl::resolve(approvals, profile, &config.access)?;
+        let verified =
+            approval::verify(approvals, profile, &config.access).with_context(invalid)?;
+        let warnings = verified
+            .warning(EXE_STEM, profile)
+            .into_iter()
+            .chain(address.warning)
+            .collect();
+        // Дальше действуют только одобренные права, в том числе разрешения сервиса.
+        config.access = verified.effective;
+        let files = FilePolicy::with_defaults(&config.access.allow_path)
+            .map_err(|err| anyhow!(err))
+            .with_context(invalid)?;
+        let mut options = local_options(&config, repo).with_context(invalid)?;
+        if caller == Caller::Console {
+            options.toolsets = selected_toolsets(&config.console_toolsets())?;
+            options.dynamic_toolsets = false;
         }
-        let (base_url, cli_toolsets) = check_args(args)?;
-        let profile = args.profile();
-        validate_profile_name(profile)?;
-        let settings = repo
-            .get(profile)
-            .with_context(|| format!("cannot load profile `{profile}`"))?
-            .unwrap_or_default();
-        let resolved = resolve_access(args, &settings, approvals)?;
-        let files =
-            FilePolicy::with_defaults(&resolved.access.allow_path).map_err(|err| anyhow!(err))?;
-        let mut options = effective_options(args, cli_toolsets, &settings, &resolved.access)?;
-        options.custom_tools =
-            tools::load_with(Some(&tools::user_tools_file(repo)), &args.tools_file)?;
-        let token = store
-            .get(profile)
-            .map_err(|err| explain_load_error(err.into(), profile))?;
-        let config = ClientConfig {
-            base_url,
-            token: Some(token),
-            timeout: Duration::from_secs(args.timeout),
-            max_response_bytes: args.max_response_bytes,
-        };
+        // Профиль и путь к бинарнику попадают в примеры `sourcecraft-mcp secret …`
+        // в инструкциях: агент вызывает CLI с тем же профилем, что и сервер.
+        let executable = std::env::current_exe().ok();
+        options.profile = Some(profile.to_owned());
+        options.executable = executable.as_ref().map(|path| path.display().to_string());
+        options.jq = jq_runner(executable.as_deref());
+        // Только с одобренным разрешением и только здесь, в локальном stdio-сервере: агент
+        // получает путь от записей хранилища этой машины к удалённому репозиторию.
+        options.keychain_source = config
+            .access
+            .switch(KEYCHAIN_SOURCE)
+            .then(|| Arc::new(SystemKeychain) as Arc<dyn Keychain>);
+        let token = load_token(store, profile)?;
         Ok(Self {
             options,
             files,
-            config,
-            warning: resolved.verified.warning(EXE_STEM, profile),
+            config: client_config(address.url, Some(token), &config.limits),
+            warnings,
         })
     }
 
     /// Сервер MCP с этими настройками.
     pub fn server(self) -> anyhow::Result<SourceCraftServer> {
-        let client = ApiClient::new(self.config)
-            .map_err(|err| anyhow!("cannot create the SourceCraft API client: {err}"))?;
-        SourceCraftServer::new(client, self.options, self.files).map_err(|err| anyhow!(err))
+        SourceCraftServer::new(api_client(self.config)?, self.options, self.files)
+            .map_err(|err| anyhow!(err))
     }
 }
 
-impl ServeArgs {
-    /// Профиль stdio-сервера.
-    pub fn profile(&self) -> &str {
-        self.profile.as_deref().unwrap_or(DEFAULT_PROFILE)
-    }
-
-    /// Что просят флаги доступа.
-    fn access_request(&self) -> AccessRequest {
-        AccessRequest::from_flags(
-            self.allow_write,
-            self.allow_destructive,
-            self.allow_path.clone(),
-        )
-    }
-
-    /// Аргументы stdio-сервера профиля без флагов: права профиля, все наборы по умолчанию.
-    /// Основа для `call` и `ui`.
-    pub fn for_profile(profile: &str) -> Self {
-        Self {
-            profile: Some(profile.to_owned()),
-            allow_write: false,
-            allow_destructive: false,
-            toolsets: Vec::new(),
-            dynamic_toolsets: false,
-            allow_secret_values: false,
-            allow_keychain_source: false,
-            allow_path: Vec::new(),
-            base_url: None,
-            timeout: DEFAULT_TIMEOUT_SECS,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            tools_file: Vec::new(),
-            http: false,
-            listen: None,
-            allowed_host: Vec::new(),
-            allowed_origin: Vec::new(),
-        }
-    }
-}
-
-/// Права stdio-сервера: права профиля, урезанные до одобренных (macOS), затем суженные
-/// флагами. Флаг сверх прав профиля — ошибка с подсказкой, где меняются права.
-pub fn resolve_access(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-    approvals: Option<&dyn ApprovalStore>,
-) -> anyhow::Result<Resolved> {
-    let profile = args.profile();
-    approval::resolve_with(
-        approvals,
-        profile,
-        &settings.access(),
-        &args.access_request(),
+/// Что делать, если сервер не запускается из-за настроек профиля.
+fn settings_error(profile: &str) -> String {
+    format!(
+        "the server cannot start with the settings of profile `{profile}`; check them in \
+         `{EXE_STEM} ui`"
     )
-    .map_err(|err| {
-        anyhow!(
-            "{err}. The access of a profile is changed with `{EXE_STEM} ui` (profile `{profile}`); \
-             registrations made by older versions with access flags are updated by \
-             `{EXE_STEM} connect`"
-        )
-    })
 }
 
 /// Уровень доступа ядра по уровню из `mcp-kit`.
@@ -351,111 +377,82 @@ pub fn approval_text(state: &ApprovalState) -> String {
     }
 }
 
-/// `serve --http`: без профиля и хранилища; токен — из каждого HTTP-запроса агента.
-async fn run_http(
-    args: &ServeArgs,
-    base_url: Url,
-    cli_toolsets: Vec<String>,
-) -> anyhow::Result<()> {
-    let mut options = http_options(args, cli_toolsets);
-    // Файлы инструментов читает оператор при запуске; агенты по HTTP их не передают,
-    // а сами инструменты не работают с локальными файлами (политика файлов отключена).
-    options.custom_tools = tools::load(&args.tools_file)?;
-    let listen = match args.listen {
-        Some(listen) => listen,
-        None => http_server::DEFAULT_LISTEN
-            .parse()
-            .context("invalid default listen address")?,
-    };
-    let http = http_server::HttpOptions {
-        allowed_hosts: http_server::allowed_hosts(listen, &args.allowed_host),
-        allowed_origins: args.allowed_origin.clone(),
-    };
-    tracing::info!(
-        access = ?options.max_access,
-        toolsets = ?options.toolsets,
-        allow_secret_values = options.allow_secret_values,
-        base_url = %base_url,
-        "настройки MCP-сервера SourceCraft (HTTP)"
-    );
-    // У общего клиента нет токена: на каждый вызов ядро делает копию с токеном запроса.
-    let client = ApiClient::new(ClientConfig {
-        base_url,
-        token: None,
-        timeout: Duration::from_secs(args.timeout),
-        max_response_bytes: args.max_response_bytes,
-    })
-    .map_err(|err| anyhow!("cannot create the SourceCraft API client: {err}"))?;
-    let server = SourceCraftServer::with_token_source(
-        client,
-        options,
-        FilePolicy::disabled(),
-        http_server::token_source(),
-    )
-    .map_err(|err| anyhow!(err))?;
-    http_server::run(server, listen, http).await
+/// Что есть в файле HTTP-сервера кроме общего: своих токенов доступа нет (клиент присылает
+/// токен SourceCraft), локальные файлы недоступны.
+const HTTP_SPEC: HttpSpec = HttpSpec {
+    tokens: false,
+    token_options: &[],
+    files: false,
+};
+
+/// Поля SourceCraft в файле HTTP-сервера.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpFields {
+    /// Адрес API: сюда уходят токены из запросов.
+    base_url: Option<String>,
+    /// Разрешить раскрывать значения секретов по явному запросу.
+    allow_secret_values: bool,
 }
 
-/// Настройки ядра в HTTP-режиме: только флаги командной строки (профилей нет),
-/// без локальных файлов и CLI в инструкциях.
-fn http_options(args: &ServeArgs, cli_toolsets: Vec<String>) -> ServerOptions {
-    ServerOptions {
-        max_access: access_level(args.allow_write, args.allow_destructive),
-        toolsets: (!cli_toolsets.is_empty()).then_some(cli_toolsets),
-        // HTTP-режим без сессий: включённые наборы негде хранить между запросами
-        // (флаг `--dynamic-toolsets` с `--http` отклоняет clap).
-        dynamic_toolsets: false,
-        allow_secret_values: args.allow_secret_values,
-        profile: None,
-        executable: None,
-        // Фильтры `jq` и здесь выполняются в отдельном процессе: это не локальные файлы
-        // агента, а защита сервера от зависших фильтров.
-        jq: jq_runner(std::env::current_exe().ok().as_deref()),
-        // Заполняет `run_http` из файлов инструментов.
-        custom_tools: Vec::new(),
-        local_machine: false,
-        // Хранилище машины HTTP-сервера агенту не принадлежит (флаг с `--http` отклоняет clap).
-        keychain_source: None,
+/// Всё, что нужно для HTTP-режима: только из файла, без профиля и хранилища.
+pub struct HttpSetup {
+    pub options: ServerOptions,
+    /// Настройки общего клиента API — без токена: на каждый вызов ядро делает копию клиента
+    /// с токеном запроса агента.
+    pub config: ClientConfig,
+    pub listen: SocketAddr,
+    pub http: http_server::HttpOptions,
+}
+
+impl HttpSetup {
+    pub fn new(config: HttpConfig<HttpFields>) -> anyhow::Result<Self> {
+        let options = ServerOptions {
+            // Сервер не на машине агента: без локальных файлов, хранилища (`keychain://`) и
+            // CLI в инструкциях.
+            local_machine: false,
+            allow_secret_values: config.service.allow_secret_values,
+            // Фильтры `jq` и здесь выполняются в отдельном процессе: это не локальные файлы
+            // агента, а защита сервера от зависших фильтров.
+            jq: jq_runner(std::env::current_exe().ok().as_deref()),
+            // Файл пользователя `tools.toml` здесь не читается.
+            ..server_options(&config.config, None)?
+        };
+        let listen = match config.listen {
+            Some(listen) => listen,
+            None => http_server::DEFAULT_LISTEN
+                .parse()
+                .context("invalid default listen address")?,
+        };
+        let base_url = config.service.base_url.as_deref().map(str::trim);
+        Ok(Self {
+            options,
+            config: client_config(
+                base_url::parse(base_url.filter(|url| !url.is_empty()))?,
+                None,
+                &config.config.limits,
+            ),
+            listen,
+            http: http_server::HttpOptions {
+                allowed_hosts: http_server::allowed_hosts(listen, &config.allowed_hosts),
+                allowed_origins: config.allowed_origins,
+                max_request_bytes: config
+                    .max_request_bytes
+                    .unwrap_or(http_server::DEFAULT_MAX_REQUEST_BYTES),
+            },
+        })
     }
-}
 
-/// Настройки ядра stdio-сервера: уровень доступа — уже разрешённые права `access`, наборы —
-/// флаги командной строки, если заданы, иначе настройки профиля.
-fn effective_options(
-    args: &ServeArgs,
-    cli_toolsets: Vec<String>,
-    settings: &ProfileSettings,
-    access: &ProfileAccess,
-) -> anyhow::Result<ServerOptions> {
-    let max_access = api_level(access.level);
-    let toolsets = if cli_toolsets.is_empty() {
-        normalize_toolsets(&settings.toolsets).map_err(|err| anyhow!("profile settings: {err}"))?
-    } else {
-        cli_toolsets
-    };
-    let executable = std::env::current_exe().ok();
-    Ok(ServerOptions {
-        max_access,
-        toolsets: (!toolsets.is_empty()).then_some(toolsets),
-        // Как `allow_secret_values`: флаг включает, без него — настройка профиля.
-        dynamic_toolsets: args.dynamic_toolsets || settings.dynamic_toolsets,
-        // Флаг командной строки включает, без него — настройка профиля. В отличие от уровня
-        // доступа одобрением на macOS не проверяется (см. `docs/security.md`).
-        allow_secret_values: args.allow_secret_values || settings.allow_secret_values,
-        // Профиль и путь к бинарнику попадают в примеры `sourcecraft-mcp secret …`
-        // в инструкциях: агент вызывает CLI с тем же профилем, что и сервер.
-        profile: Some(args.profile().to_owned()),
-        executable: executable.as_ref().map(|path| path.display().to_string()),
-        jq: jq_runner(executable.as_deref()),
-        // Заполняет `run` из файлов инструментов.
-        custom_tools: Vec::new(),
-        local_machine: true,
-        // Только по явному флагу и только здесь, в локальном stdio-сервере: агент получает
-        // путь от записей хранилища этой машины к удалённому репозиторию.
-        keychain_source: args
-            .allow_keychain_source
-            .then(|| Arc::new(SystemKeychain) as Arc<dyn sourcecraft_api::keychain::Keychain>),
-    })
+    pub fn server(self) -> anyhow::Result<(SourceCraftServer, http_server::HttpOptions)> {
+        let server = SourceCraftServer::with_token_source(
+            api_client(self.config)?,
+            self.options,
+            FilePolicy::disabled(),
+            http_server::token_source(),
+        )
+        .map_err(|err| anyhow!(err))?;
+        Ok((server, self.http))
+    }
 }
 
 /// Фильтры `jq` выполняются в дочернем процессе этого же бинарника: зависший или
@@ -475,8 +472,9 @@ fn jq_runner(executable: Option<&Path>) -> JqRunner {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
     use sourcecraft_api::auth::MemoryStore;
-    use sourcecraft_api::{AccessLevel, ApiToken};
+    use sourcecraft_mcp_core::available_toolsets;
 
     use super::*;
 
@@ -486,198 +484,265 @@ mod tests {
         serve: ServeArgs,
     }
 
-    fn try_parse(args: &[&str]) -> Result<ServeArgs, clap::Error> {
-        let mut argv = vec!["serve"];
-        argv.extend_from_slice(args);
-        Wrapper::try_parse_from(argv).map(|w| w.serve)
-    }
-
-    fn parse(args: &[&str]) -> ServeArgs {
-        try_parse(args).unwrap()
-    }
-
-    fn profile(write: bool, destructive: bool, toolsets: &[&str]) -> ProfileSettings {
-        ProfileSettings {
-            client: None,
-            allow_write: write,
-            allow_destructive: destructive,
-            allow_path: Vec::new(),
-            toolsets: toolsets.iter().map(|s| s.to_string()).collect(),
-            allow_secret_values: false,
-            dynamic_toolsets: false,
-        }
-    }
-
-    fn try_options(args: &[&str], settings: &ProfileSettings) -> anyhow::Result<ServerOptions> {
-        let args = parse(args);
-        let cli = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-        let resolved = resolve_access(&args, settings, None)?;
-        effective_options(&args, cli, settings, &resolved.access)
-    }
-
-    fn options(args: &[&str], settings: &ProfileSettings) -> ServerOptions {
-        try_options(args, settings).unwrap()
-    }
-
-    /// Профиль `ci` во временном каталоге и токен в памяти: настоящий keychain не трогаем.
-    fn fixture(settings: ProfileSettings) -> (tempfile::TempDir, ProfileRepo, MemoryStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = ProfileRepo::in_dir(dir.path().join("config"));
-        repo.upsert("ci", settings).unwrap();
-        let store = MemoryStore::new();
-        store.set("ci", &ApiToken::new("test-token")).unwrap();
-        (dir, repo, store)
+    fn parse(args: &[&str]) -> Result<ServeArgs, clap::Error> {
+        Wrapper::try_parse_from([&["serve"], args].concat()).map(|w| w.serve)
     }
 
     #[test]
-    fn defaults() {
-        let args = parse(&[]);
-        assert_eq!(args.profile, None);
-        assert!(!args.http);
-        assert_eq!(args.listen, None);
-        assert_eq!(args.timeout, 60);
-        assert_eq!(args.max_response_bytes, 256 * 1024);
-        assert!(args.allow_path.is_empty());
-        let opts = options(&[], &ProfileSettings::default());
-        assert_eq!(opts.max_access, AccessLevel::Read);
-        assert_eq!(opts.toolsets, None);
-        assert!(!opts.allow_secret_values);
-        assert_eq!(opts.profile.as_deref(), Some("default"));
-        assert!(opts.local_machine);
-    }
-
-    #[test]
-    fn http_flags() {
-        let args = parse(&[
-            "--http",
-            "--listen",
-            "0.0.0.0:9000",
-            "--allowed-host",
-            "mcp.example.com",
-            "--allowed-origin",
-            "http://localhost:6274",
-            "--allow-write",
-            "--toolsets",
-            "issues",
-        ]);
-        assert!(args.http);
-        assert_eq!(args.listen, Some("0.0.0.0:9000".parse().unwrap()));
-        let opts = http_options(&args, normalize_toolsets(&args.toolsets).unwrap());
-        assert_eq!(opts.max_access, AccessLevel::Write);
-        assert_eq!(opts.toolsets, Some(vec!["issues".to_owned()]));
-        assert!(!opts.local_machine);
-        assert_eq!(opts.profile, None);
-        assert_eq!(opts.executable, None);
-    }
-
-    #[test]
-    fn http_rejects_local_only_flags() {
-        for extra in [
-            ["--profile", "codex"],
-            ["--allow-path", "/tmp"],
-            ["--allow-keychain-source", "--allow-write"],
-        ] {
-            let mut argv = vec!["--http"];
-            argv.extend_from_slice(&extra);
-            let err = try_parse(&argv).unwrap_err();
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::ArgumentConflict,
-                "{err}"
-            );
-            assert!(err.to_string().contains(extra[0]), "{err}");
-        }
-        let err = try_parse(&["--http", "--dynamic-toolsets"]).unwrap_err();
+    fn only_profile_or_http_config() {
+        let args = parse(&[]).unwrap();
+        assert_eq!((args.profile, args.http_config), (None, None));
+        let args = parse(&["--profile", "ci"]).unwrap();
+        assert_eq!(args.profile.as_deref(), Some("ci"));
+        let args = parse(&["--http-config", "/etc/sourcecraft-mcp/http.toml"]).unwrap();
+        assert_eq!(
+            args.http_config.as_deref(),
+            Some(Path::new("/etc/sourcecraft-mcp/http.toml"))
+        );
+        let err = parse(&["--http-config", "http.toml", "--profile", "ci"]).unwrap_err();
         assert_eq!(
             err.kind(),
             clap::error::ErrorKind::ArgumentConflict,
             "{err}"
         );
-        // Флаги HTTP без --http — ошибка, а не молчаливое игнорирование.
-        for flag in [
-            ["--listen", "127.0.0.1:1"],
-            ["--allowed-origin", "http://x"],
-            ["--allowed-host", "x"],
-        ] {
-            let err = try_parse(&flag).unwrap_err();
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "{err}"
-            );
-        }
-        assert!(try_parse(&["--listen", "localhost:80", "--http"]).is_err());
+    }
+
+    fn http(text: &str) -> anyhow::Result<HttpSetup> {
+        HttpSetup::new(HttpConfig::parse(text, &HTTP_SPEC)?)
+    }
+
+    fn http_error(text: &str) -> String {
+        format!("{:#}", http(text).err().unwrap())
     }
 
     #[test]
-    fn secret_values_flag() {
-        assert!(
-            options(&["--allow-secret-values"], &ProfileSettings::default()).allow_secret_values
-        );
-        let saved = ProfileSettings {
-            allow_secret_values: true,
-            ..ProfileSettings::default()
-        };
-        assert!(options(&[], &saved).allow_secret_values);
-    }
-
-    #[test]
-    fn flags_narrow_access_and_win_for_toolsets() {
-        let saved = profile(true, true, &["issues"]);
-        let opts = options(&[], &saved);
-        assert_eq!(opts.max_access, AccessLevel::Destructive);
-        assert_eq!(opts.toolsets, Some(vec!["issues".to_owned()]));
-
-        let opts = options(&["--allow-write", "--toolsets", "repository,ci-cd"], &saved);
-        assert_eq!(opts.max_access, AccessLevel::Write);
+    fn http_settings_come_from_the_file() {
+        let setup = http(
+            r#"
+listen = "0.0.0.0:9000"
+allowed_hosts = ["mcp.example.com"]
+allowed_origins = ["http://localhost:6274"]
+access = "write"
+toolsets = ["issues"]
+allow_secret_values = true
+base_url = "https://sc.example.com"
+max_request_bytes = 4096
+timeout = 5
+max_response_bytes = 1000
+"#,
+        )
+        .unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Write);
+        assert_eq!(setup.options.toolsets, Some(vec!["issues".to_owned()]));
+        assert!(setup.options.allow_secret_values);
+        assert!(!setup.options.local_machine);
+        assert!(!setup.options.dynamic_toolsets);
+        assert!(setup.options.keychain_source.is_none());
+        assert_eq!(setup.options.profile, None);
+        assert_eq!(setup.options.executable, None);
+        assert_eq!(setup.listen, "0.0.0.0:9000".parse().unwrap());
         assert_eq!(
-            opts.toolsets,
-            Some(vec!["repository".to_owned(), "ci-cd".to_owned()])
+            setup.http.allowed_hosts,
+            ["localhost", "127.0.0.1", "::1", "mcp.example.com"]
         );
-
-        // Флаги не расширяют права профиля.
-        let err = try_options(&["--allow-destructive"], &profile(false, false, &[])).unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("profile allows only `read`"), "{text}");
-        assert!(
-            text.contains("`sourcecraft-mcp ui` (profile `default`)"),
-            "{text}"
-        );
-        assert!(try_options(&["--allow-destructive"], &profile(true, false, &[])).is_err());
-        // Старая регистрация с флагами в пределах профиля запускается.
-        let opts = options(&["--allow-write", "--allow-destructive"], &saved);
-        assert_eq!(opts.max_access, AccessLevel::Destructive);
+        assert_eq!(setup.http.allowed_origins, ["http://localhost:6274"]);
+        assert_eq!(setup.http.max_request_bytes, 4096);
+        assert_eq!(setup.config.base_url.as_str(), "https://sc.example.com/");
+        assert_eq!(setup.config.timeout, Duration::from_secs(5));
+        assert_eq!(setup.config.max_response_bytes, 1000);
+        // У общего клиента токена нет: он приходит с каждым запросом.
+        assert!(setup.config.token.is_none());
+        let (server, _) = setup.server().unwrap();
+        assert!(server.instructions().contains("HTTP mode"));
     }
 
     #[test]
-    fn allow_path_comes_from_profile_and_flags_narrow_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let inner = root.join("inner");
-        std::fs::create_dir(&inner).unwrap();
+    fn http_defaults() {
+        let setup = http("").unwrap();
+        assert_eq!(setup.listen, "127.0.0.1:8765".parse().unwrap());
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert_eq!(setup.options.toolsets, None);
+        assert!(!setup.options.allow_secret_values);
+        assert!(setup.options.custom_tools.is_empty());
+        assert!(setup.http.allowed_origins.is_empty());
+        assert_eq!(setup.http.max_request_bytes, 4 * 1024 * 1024);
+        assert_eq!(
+            setup.config.base_url.as_str(),
+            "https://api.sourcecraft.tech/"
+        );
+        assert_eq!(setup.config.timeout, Duration::from_secs(60));
+        assert_eq!(setup.config.max_response_bytes, 256 * 1024);
+    }
+
+    #[test]
+    fn http_file_is_checked() {
+        let err = http_error("base_url = \"http://sc.example.com\"");
+        assert!(err.contains("`base_url`: http is allowed only"), "{err}");
+        let err = http_error("toolsets = [\"repos\"]");
+        assert!(err.contains("unknown toolset `repos`"), "{err}");
+        assert!(http_error("max_request_bytes = 0").contains("max_request_bytes"));
+        assert!(http_error("timeout = 0").contains("timeout"));
+        // Того, что есть только у stdio, в файле нет: профиль, каталоги, наборы по запросу,
+        // хранилище, токены доступа сервера.
+        for text in [
+            "profile = \"ci\"",
+            "allow_path = [\"/tmp\"]",
+            "dynamic_toolsets = true",
+            "allow_keychain_source = true",
+            "keychain_source = true",
+            "[[tokens]]\nname = \"a\"\nsha256 = \"b\"",
+            "listen = \"localhost:80\"",
+        ] {
+            http_error(text);
+        }
+    }
+
+    /// Пример для `compose.yaml` и файл образа по умолчанию разбираются и дают только чтение.
+    #[test]
+    fn shipped_http_files_are_valid() {
+        let example = http(include_str!("../../../../http.example.toml")).unwrap();
+        assert_eq!(example.options.max_access, AccessLevel::Read);
+        assert_eq!(example.listen, "0.0.0.0:8765".parse().unwrap());
+        assert!(
+            example
+                .http
+                .allowed_hosts
+                .contains(&"sourcecraft-mcp".into())
+        );
+
+        let image = http(include_str!("../../../../docker/http.toml")).unwrap();
+        assert_eq!(image.listen, "0.0.0.0:8765".parse().unwrap());
+        assert_eq!(image.options.max_access, AccessLevel::Read);
+        assert!(!image.options.allow_secret_values);
+    }
+
+    #[test]
+    fn log_filter_is_checked() {
+        assert!(log_filter(None).is_ok());
+        assert!(log_filter(Some("sourcecraft_mcp_core=debug,info")).is_ok());
+        let err = log_filter(Some("sourcecraft=loud"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`log_level` `sourcecraft=loud`"), "{err}");
+    }
+
+    fn profile(write: bool, destructive: bool, toolsets: &[&str]) -> ProfileSettings {
+        ProfileSettings {
+            allow_write: write,
+            allow_destructive: destructive,
+            toolsets: toolsets.iter().map(|s| s.to_string()).collect(),
+            ..ProfileSettings::default()
+        }
+    }
+
+    /// Профили во временном каталоге и токен профиля `ci` в памяти: системный keychain не
+    /// трогаем.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        repo: ProfileRepo,
+        store: MemoryStore,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let fixture = Self::without_token();
+            fixture
+                .store
+                .set("ci", &ApiToken::new("test-token"))
+                .unwrap();
+            fixture
+        }
+
+        fn without_token() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                repo: ProfileRepo::in_dir(dir.path().join("config")),
+                dir,
+                store: MemoryStore::new(),
+            }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.path().canonicalize().unwrap()
+        }
+
+        fn load_with(
+            &self,
+            settings: &ProfileSettings,
+            caller: Caller,
+            approvals: Option<&dyn ApprovalStore>,
+        ) -> anyhow::Result<Setup> {
+            Setup::load("ci", settings, caller, &self.store, &self.repo, approvals)
+        }
+
+        fn load(&self, settings: &ProfileSettings) -> anyhow::Result<Setup> {
+            self.load_with(settings, Caller::Agent, None)
+        }
+
+        fn console(&self, settings: &ProfileSettings) -> Setup {
+            self.load_with(settings, Caller::Console, None).unwrap()
+        }
+
+        fn error(&self, settings: &ProfileSettings) -> String {
+            format!("{:#}", self.load(settings).err().unwrap())
+        }
+
+        fn write(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.repo.path().with_file_name(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    #[test]
+    fn defaults() {
+        let setup = Fixture::new().load(&ProfileSettings::default()).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert_eq!(setup.options.toolsets, None);
+        assert!(!setup.options.dynamic_toolsets);
+        assert!(!setup.options.allow_secret_values);
+        assert!(setup.options.keychain_source.is_none());
+        assert!(setup.options.custom_tools.is_empty());
+        assert_eq!(setup.options.profile.as_deref(), Some("ci"));
+        assert!(setup.options.executable.is_some());
+        assert!(setup.options.local_machine);
+        assert_eq!(
+            setup.config.base_url.as_str(),
+            "https://api.sourcecraft.tech/"
+        );
+        assert_eq!(setup.config.token.as_ref().unwrap().expose(), "test-token");
+        assert_eq!(setup.config.timeout, Duration::from_secs(60));
+        assert_eq!(setup.config.max_response_bytes, 256 * 1024);
+        assert!(setup.warnings.is_empty());
+        assert!(setup.server().is_ok());
+    }
+
+    #[test]
+    fn everything_comes_from_the_profile() {
+        let fixture = Fixture::new();
+        let root = fixture.root();
         let saved = ProfileSettings {
             allow_path: vec![root.clone()],
-            ..ProfileSettings::default()
+            allow_secret_values: true,
+            allow_keychain_source: true,
+            base_url: Some("https://sc.example.com".into()),
+            timeout: Some(5),
+            max_response_bytes: Some(1000),
+            log_level: Some("debug".into()),
+            ..profile(true, false, &["issues", "ci-cd"])
         };
-        let resolved = resolve_access(&parse(&[]), &saved, None).unwrap();
-        assert_eq!(resolved.access.allow_path, vec![root.clone()]);
-        let args = parse(&["--allow-path", inner.to_str().unwrap()]);
-        let resolved = resolve_access(&args, &saved, None).unwrap();
-        assert_eq!(resolved.access.allow_path, vec![inner]);
-        let other = tempfile::tempdir().unwrap();
-        let args = parse(&["--allow-path", other.path().to_str().unwrap()]);
-        let err = resolve_access(&args, &saved, None).unwrap_err();
-        assert!(
-            err.to_string().contains("not inside a directory allowed"),
-            "{err}"
+        let setup = fixture.load(&saved).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Write);
+        assert_eq!(
+            setup.options.toolsets,
+            Some(vec!["issues".to_owned(), "ci-cd".to_owned()])
         );
-        // Без каталогов в профиле `--allow-path` ничего не добавляет: ошибка.
-        let args = parse(&["--allow-path", root.to_str().unwrap()]);
-        assert!(resolve_access(&args, &ProfileSettings::default(), None).is_err());
-
-        // Каталоги профиля попадают в политику файлов сервера.
-        let (_cfg, repo, store) = fixture(saved);
-        let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
+        assert!(setup.options.allow_secret_values);
+        assert!(setup.options.keychain_source.is_some());
+        assert_eq!(setup.config.base_url.as_str(), "https://sc.example.com/");
+        assert_eq!(setup.config.timeout, Duration::from_secs(5));
+        assert_eq!(setup.config.max_response_bytes, 1000);
         // На Windows `canonicalize` даёт verbatim-путь (`\\?\C:\…`), а в описании
         // корней он показывается без префикса.
         let shown = root.display().to_string();
@@ -687,80 +752,171 @@ mod tests {
     }
 
     #[test]
-    fn unapproved_access_runs_read_only_with_a_warning() {
-        use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
+    fn toolsets_depend_on_the_caller() {
+        let fixture = Fixture::new();
+        let chosen = profile(false, false, &["issues"]);
+        let only_issues = Some(vec!["issues".to_owned()]);
+        assert_eq!(fixture.load(&chosen).unwrap().options.toolsets, only_issues);
+        assert_eq!(fixture.console(&chosen).options.toolsets, only_issues);
 
-        let (_dir, repo, store) = fixture(profile(true, true, &[]));
-        let approvals = MemoryApprovals::default();
-        let load = |args: &[&str]| {
-            Setup::load(
-                &parse(args),
-                &store,
-                &repo,
-                Some(&approvals as &dyn ApprovalStore),
-            )
-            .unwrap()
+        let dynamic = ProfileSettings {
+            dynamic_toolsets: true,
+            ..chosen
         };
-        let setup = load(&["--profile", "ci"]);
-        assert_eq!(setup.options.max_access, AccessLevel::Read);
-        let warning = setup.warning.unwrap();
-        assert!(warning.contains("not approved on this Mac"), "{warning}");
-        assert!(warning.contains("sourcecraft-mcp ui"), "{warning}");
-        // Старая регистрация с флагами в пределах профиля запускается, но на чтение.
-        let setup = load(&["--profile", "ci", "--allow-destructive"]);
-        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        let options = fixture.load(&dynamic).unwrap().options;
+        assert!(options.dynamic_toolsets);
+        assert_eq!(options.toolsets, only_issues);
+        // В консоли включать наборы по запросу некому: сразу доступны все.
+        let options = fixture.console(&dynamic).options;
+        assert!(!options.dynamic_toolsets);
+        assert_eq!(options.toolsets.unwrap().len(), available_toolsets().len());
 
-        approvals
-            .save(
-                "ci",
-                &ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![]),
-            )
-            .unwrap();
-        let setup = load(&["--profile", "ci"]);
-        assert_eq!(setup.options.max_access, AccessLevel::Write);
-        assert!(setup.warning.unwrap().contains("only `write` is approved"));
-
-        approvals
-            .save(
-                "ci",
-                &ProfileAccess::new(mcp_kit::AccessLevel::Destructive, vec![]),
-            )
-            .unwrap();
-        let setup = load(&["--profile", "ci"]);
-        assert_eq!(setup.options.max_access, AccessLevel::Destructive);
-        assert!(setup.warning.is_none());
+        let all = fixture.load(&profile(false, false, &["all"])).unwrap();
+        let plain = fixture.load(&ProfileSettings::default()).unwrap();
+        assert_eq!(
+            all.server().unwrap().instructions(),
+            plain.server().unwrap().instructions()
+        );
     }
 
     #[test]
-    fn setup_reads_the_token_last_and_explains_a_missing_one() {
-        let (_dir, repo, _store) = fixture(profile(false, false, &[]));
-        let empty = MemoryStore::new();
-        let err = Setup::load(&parse(&["--profile", "ci"]), &empty, &repo, None)
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("auth login --profile ci"), "{err}");
-        // Ошибка прав — до обращения к хранилищу токенов.
-        let err = Setup::load(
-            &parse(&["--profile", "ci", "--allow-write"]),
-            &empty,
-            &repo,
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(err.to_string().contains("profile allows only"), "{err}");
-        let err = Setup::load(&parse(&["--profile=a/b"]), &empty, &repo, None)
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("invalid profile name"), "{err}");
+    fn unapproved_access_runs_read_only_with_a_warning() {
+        let fixture = Fixture::new();
+        let saved = ProfileSettings {
+            allow_path: vec![fixture.root()],
+            ..profile(true, true, &[])
+        };
+        let approvals = MemoryApprovals::default();
+        let load = |caller| fixture.load_with(&saved, caller, Some(&approvals)).unwrap();
+        // `call` и `ui` ограничены так же, как `serve`.
+        for caller in [Caller::Agent, Caller::Console] {
+            let setup = load(caller);
+            assert_eq!(setup.options.max_access, AccessLevel::Read);
+            let defaults = FilePolicy::with_defaults(&[]).unwrap().describe_roots();
+            assert_eq!(setup.files.describe_roots(), defaults);
+            let [warning] = setup.warnings.as_slice() else {
+                panic!("{:?}", setup.warnings);
+            };
+            assert!(warning.contains("not approved on this Mac"), "{warning}");
+            assert!(warning.contains("sourcecraft-mcp ui"), "{warning}");
+        }
 
-        let (_dir, repo, store) = fixture(profile(true, false, &["issues"]));
-        let setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
+        let mut approved = saved.config().access;
+        approved.level = mcp_kit::AccessLevel::Write;
+        approvals.save("ci", &approved).unwrap();
+        let setup = load(Caller::Agent);
         assert_eq!(setup.options.max_access, AccessLevel::Write);
-        assert_eq!(setup.options.profile.as_deref(), Some("ci"));
-        assert_eq!(setup.config.token.as_ref().unwrap().expose(), "test-token");
-        assert!(setup.warning.is_none());
-        assert!(setup.server().is_ok());
+        assert!(setup.warnings[0].contains("is approved on this Mac"));
+
+        approvals.save("ci", &saved.config().access).unwrap();
+        let setup = load(Caller::Agent);
+        assert_eq!(setup.options.max_access, AccessLevel::Destructive);
+        assert!(setup.warnings.is_empty());
+    }
+
+    /// Одобрение прежней версии не содержит разрешений: уровень действует, а раскрытие
+    /// значений секретов, `keychain://` и адрес API — нет, пока владелец их не одобрит.
+    #[test]
+    fn unapproved_permissions_do_not_work() {
+        let fixture = Fixture::new();
+        let saved = ProfileSettings {
+            allow_secret_values: true,
+            allow_keychain_source: true,
+            base_url: Some("https://sc.example.com".into()),
+            ..profile(true, false, &[])
+        };
+        let approvals = MemoryApprovals::default();
+        approvals
+            .save("ci", &profile(true, false, &[]).config().access)
+            .unwrap();
+        let load = || {
+            fixture
+                .load_with(&saved, Caller::Agent, Some(&approvals))
+                .unwrap()
+        };
+        let setup = load();
+        assert_eq!(setup.options.max_access, AccessLevel::Write);
+        assert!(!setup.options.allow_secret_values);
+        assert!(setup.options.keychain_source.is_none());
+        assert_eq!(
+            setup.config.base_url.as_str(),
+            "https://api.sourcecraft.tech/"
+        );
+        let warnings = setup.warnings.join("\n");
+        assert!(warnings.contains("secret values"), "{warnings}");
+        assert!(warnings.contains("the API address"), "{warnings}");
+
+        approvals.save("ci", &saved.config().access).unwrap();
+        let setup = load();
+        assert!(setup.options.allow_secret_values);
+        assert!(setup.options.keychain_source.is_some());
+        assert_eq!(setup.config.base_url.as_str(), "https://sc.example.com/");
+        assert!(setup.warnings.is_empty());
+    }
+
+    /// Файл профилей могли изменить руками, поэтому запуск проверяет настройки сам — так же,
+    /// как `ui` перед сохранением, и до чтения токена.
+    #[test]
+    fn invalid_settings_are_reported() {
+        let fixture = Fixture::without_token();
+        let missing = fixture.root().join("missing");
+        for (settings, expected) in [
+            (profile(false, false, &["repos"]), "unknown toolset `repos`"),
+            (
+                ProfileSettings {
+                    timeout: Some(0),
+                    ..ProfileSettings::default()
+                },
+                "`timeout` must be greater than 0",
+            ),
+            (
+                ProfileSettings {
+                    log_level: Some("sourcecraft=loud".into()),
+                    ..ProfileSettings::default()
+                },
+                "`log_level` `sourcecraft=loud`",
+            ),
+            (
+                ProfileSettings {
+                    tools_file: vec!["tools.toml".into()],
+                    ..ProfileSettings::default()
+                },
+                "must be an absolute path",
+            ),
+            (
+                ProfileSettings {
+                    tools_file: vec![missing.clone()],
+                    ..ProfileSettings::default()
+                },
+                "cannot read the custom tools file",
+            ),
+            (
+                ProfileSettings {
+                    allow_path: vec![missing.clone()],
+                    ..ProfileSettings::default()
+                },
+                "missing",
+            ),
+            (
+                ProfileSettings {
+                    base_url: Some("http://sc.example.com".into()),
+                    ..ProfileSettings::default()
+                },
+                "http is allowed only for localhost",
+            ),
+        ] {
+            let err = fixture.error(&settings);
+            assert!(err.contains(expected), "{expected}: {err}");
+            assert!(err.contains("`sourcecraft-mcp ui`"), "{err}");
+            let err = check_config(&settings.config(), &fixture.repo).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
+        check_config(&ProfileConfig::default(), &fixture.repo).unwrap();
+
+        // Настройки верны, а токена нет.
+        let err = fixture.error(&ProfileSettings::default());
+        assert!(err.contains("auth login --profile ci"), "{err}");
     }
 
     #[test]
@@ -768,69 +924,62 @@ mod tests {
         assert!(approval_text(&ApprovalState::NotRequired).contains("token's roles"));
         assert_eq!(
             approval_text(&ApprovalState::Exceeds {
-                approved: ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![])
+                approved: profile(true, false, &[]).config().access
             }),
             "only `write` is approved on this Mac"
         );
     }
 
     #[test]
-    fn dynamic_toolsets_flag() {
-        assert!(!options(&[], &ProfileSettings::default()).dynamic_toolsets);
-        let opts = options(
-            &["--dynamic-toolsets", "--toolsets", "issues"],
-            &ProfileSettings::default(),
-        );
-        assert!(opts.dynamic_toolsets);
-        assert_eq!(opts.toolsets, Some(vec!["issues".to_owned()]));
-        let saved = ProfileSettings {
-            dynamic_toolsets: true,
-            ..ProfileSettings::default()
-        };
-        assert!(options(&[], &saved).dynamic_toolsets);
-    }
-
-    #[test]
-    fn keychain_source_needs_the_flag() {
-        assert!(
-            options(&[], &ProfileSettings::default())
-                .keychain_source
-                .is_none()
-        );
-        assert!(
-            options(&["--allow-keychain-source"], &ProfileSettings::default())
-                .keychain_source
-                .is_some()
-        );
-    }
-
-    #[test]
     fn profile_access_combinations() {
-        let cases = [
+        let fixture = Fixture::new();
+        for (write, destructive, level) in [
             (false, false, AccessLevel::Read),
             (true, false, AccessLevel::Write),
             // Старый профиль без allow_write: удаление всё равно подразумевает запись.
             (false, true, AccessLevel::Destructive),
             (true, true, AccessLevel::Destructive),
-        ];
-        for (write, destructive, level) in cases {
-            let opts = options(&[], &profile(write, destructive, &[]));
+        ] {
+            let setup = fixture.load(&profile(write, destructive, &[])).unwrap();
             assert_eq!(
-                opts.max_access, level,
+                setup.options.max_access, level,
                 "write={write} destructive={destructive}"
             );
         }
     }
 
+    const TOOLS_TOML: &str = "[[tools]]\nname = \"my_profile\"\ndescription = \"Me\"\n\
+                              method = \"GET\"\npath = \"/user\"\n";
+
     #[test]
-    fn repeatable_allow_path() {
-        let args = parse(&["--allow-path", "/a", "--allow-path", "/b"]);
-        assert_eq!(args.allow_path, [PathBuf::from("/a"), PathBuf::from("/b")]);
+    fn profile_adds_tools_files_to_the_user_file() {
+        let fixture = Fixture::new();
+        let team = fixture.write("team.toml", TOOLS_TOML);
+        let saved = ProfileSettings {
+            tools_file: vec![team],
+            ..ProfileSettings::default()
+        };
+        let setup = fixture.load(&saved).unwrap();
+        assert_eq!(setup.options.custom_tools.len(), 1);
+        // Имена проверяются вместе с `tools.toml`.
+        fixture.write(tools::TOOLS_FILE, TOOLS_TOML);
+        let setup = fixture.load(&ProfileSettings::default()).unwrap();
+        assert_eq!(setup.options.custom_tools.len(), 1);
+        let err = fixture.error(&saved);
+        assert!(err.contains("defined more than once"), "{err}");
+        let err = check_config(&saved.config(), &fixture.repo).unwrap_err();
+        assert!(format!("{err:#}").contains("defined more than once"));
     }
 
     #[test]
-    fn invalid_profile_toolsets_are_reported() {
-        let err = try_options(&[], &profile(false, false, &["repos"])).unwrap_err();
-        assert!(err.to_string().contains("unknown toolset `repos`"));
+    fn http_reads_only_its_tools_files() {
+        let fixture = Fixture::without_token();
+        let team = fixture.write("team.toml", TOOLS_TOML);
+        let setup = http(&format!("tools_file = [{team:?}]")).unwrap();
+        assert_eq!(setup.options.custom_tools.len(), 1);
+
+        let bad = fixture.write("bad.toml", "[[tools]]\nname = \"x\"\n");
+        let err = http_error(&format!("tools_file = [{bad:?}]"));
+        assert!(err.contains("bad.toml"), "{err}");
     }
 }

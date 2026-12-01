@@ -42,11 +42,14 @@ use crate::error::{ToolError, describe_api_error};
 use crate::files::FilePolicy;
 use crate::jq::{FILTER_INPUT_LIMIT, JqFilter, take_jq};
 use crate::redact::{redact_api_error, redact_response};
-use crate::registry::{ToolKind, ToolRegistry, access_hint, access_name};
+use crate::registry::{
+    ToolKind, ToolRegistry, access_hint, access_name, settings_change, settings_place,
+};
 use crate::request::{build_request, check_guards};
 use crate::response::{TRUNCATED_NOTE, body_text, failure, response_text, success, truncate_text};
 use crate::secret_copy::{CopyPolicy, copy_secret};
 use crate::secrets::{SECRET_SET_TOOL, SET_SECRET_OPERATION, build_secret_set, scrub, take_reveal};
+use crate::toolsets::{is_every_toolset, normalize_toolsets};
 
 /// Сколько `secret_copy` ждёт завершения записи секрета.
 const SECRET_COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -438,7 +441,7 @@ impl SourceCraftServer {
             keychain_hint: if inner.options.local_machine {
                 "local keychain sources (`keychain://…`) are disabled on this server: they would \
                  upload data from this machine. The user can run `sourcecraft-mcp secret copy` \
-                 in a terminal, or restart the server with --allow-keychain-source"
+                 in a terminal, or allow them for the server's profile in `sourcecraft-mcp ui`"
             } else {
                 "keychain sources (`keychain://…`) are not available: this server runs on \
                  another machine (HTTP mode); copy between repositories (`sc://…`) only"
@@ -673,50 +676,33 @@ fn uses_legacy_session(context: &RequestContext<RoleServer>) -> bool {
 
 /// Инструкции сервера для агента (поле `instructions` в `initialize`).
 pub fn server_instructions(options: &ServerOptions, files: &FilePolicy) -> String {
-    let access = match (options.max_access, options.local_machine) {
-        (AccessLevel::Read, true) => {
+    let change = settings_change(options.local_machine);
+    let access = match options.max_access {
+        AccessLevel::Read => format!(
             "This server is read-only: only tools that read data are available. Tools that \
-             create or change data are enabled when the user allows `write` access for the \
-             server's profile, and tools that delete data with `destructive` access (the user \
-             does it with `sourcecraft-mcp ui`, then restarts the client). If a task needs \
-             them, ask the user instead of looking for workarounds."
-        }
-        (AccessLevel::Read, false) => {
-            "This server is read-only: only tools that read data are available. Tools that \
-             create or change data are enabled when the user starts the server with \
-             --allow-write, and tools that delete data with --allow-destructive. If a task needs \
-             them, ask the user instead of looking for workarounds."
-        }
-        (AccessLevel::Write, true) => {
+             create or change data need `write` access, and tools that delete data need \
+             `destructive` access: only the user can allow it {change}. If a task needs them, \
+             ask the user instead of looking for workarounds."
+        ),
+        AccessLevel::Write => format!(
             "This server can read, create and change data, but not delete it: deleting tools \
-             (and making a repository public) need `destructive` access for the server's profile \
-             (`sourcecraft-mcp ui`). Confirm changes with the user when they were not explicitly \
+             (and making a repository public) need `destructive` access, which only the user \
+             can allow {change}. Confirm changes with the user when they were not explicitly \
              requested."
-        }
-        (AccessLevel::Write, false) => {
-            "This server can read, create and change data, but not delete it: deleting tools \
-             (and making a repository public) need the user to start the server with \
-             --allow-destructive. Confirm changes with the user when they were not explicitly \
-             requested."
-        }
-        (AccessLevel::Destructive, _) => {
-            "This server can read, change and delete data. Deleting is irreversible: confirm \
-             with the user before calling destructive tools unless they explicitly asked for it."
-        }
+        ),
+        AccessLevel::Destructive => "This server can read, change and delete data. Deleting is \
+             irreversible: confirm with the user before calling destructive tools unless they \
+             explicitly asked for it."
+            .to_owned(),
     };
-    let names: Vec<&str> = options
-        .toolsets
-        .iter()
-        .flatten()
-        .map(|n| n.trim())
-        .filter(|n| !n.is_empty())
-        .collect();
-    let toolsets = if names.is_empty() {
-        String::new()
-    } else if options.dynamic_toolsets {
-        format!(" Toolsets enabled at start: {}.", names.join(", "))
-    } else {
-        format!(" Only these toolsets are enabled: {}.", names.join(", "))
+    // Неизвестные наборы отклонил реестр: он строится раньше инструкций.
+    let names =
+        normalize_toolsets(options.toolsets.as_deref().unwrap_or_default()).unwrap_or_default();
+    let toolsets = match (names.is_empty(), options.dynamic_toolsets) {
+        (true, _) => String::new(),
+        (false, true) => format!(" Toolsets enabled at start: {}.", names.join(", ")),
+        (false, false) if is_every_toolset(&names) => String::new(),
+        (false, false) => format!(" Only these toolsets are enabled: {}.", names.join(", ")),
     };
     let dynamic = if options.dynamic_toolsets {
         "\n- Toolsets: tools are loaded on demand, by toolset. Call `list_toolsets` to see the \
@@ -746,7 +732,7 @@ pub fn server_instructions(options: &ServerOptions, files: &FilePolicy) -> Strin
          reported before the request is sent; a filter that fails at runtime (after the \
          request succeeded) returns an error that says so.\n\
          - Finding operations: `api_search` searches all API operations, including tools not \
-         enabled here, and tells which flag enables them. `api_request` calls any relative API \
+         enabled here, and tells what enables them. `api_request` calls any relative API \
          path within the server's access level (toolsets do not limit it); prefer the dedicated \
          tool when one exists.{dynamic}\n\
          {machine}",
@@ -875,6 +861,10 @@ fn secrets_instructions(options: &ServerOptions) -> String {
     } else {
         "This server does not reveal them; work with keys only."
     };
+    let needs_access = format!(
+        "Setting secrets (`secret_set`) needs `destructive` access {}.",
+        settings_place(options.local_machine)
+    );
     let set = match (
         options.max_access.allows(AccessLevel::Destructive),
         options.local_machine,
@@ -889,13 +879,7 @@ fn secrets_instructions(options: &ServerOptions) -> String {
              The value passes through the conversation, so set a secret only with a value the \
              user gave you for this purpose; otherwise ask the user to set it in SourceCraft."
         }
-        (false, true) => {
-            "Setting secrets (`secret_set`) needs `destructive` access for the server's profile \
-             (`sourcecraft-mcp ui`)."
-        }
-        (false, false) => {
-            "Setting secrets (`secret_set`) needs the server to run with --allow-destructive."
-        }
+        (false, _) => needs_access.as_str(),
     };
     let usage = if options.local_machine {
         "To use a secret, reference it by key (for example in CI configuration) or use the CLI \
@@ -944,6 +928,15 @@ mod tests {
         );
         assert!(write.contains("(write access)"));
         assert!(write.contains("Only these toolsets are enabled: issues."));
+
+        let all = server_instructions(
+            &ServerOptions {
+                toolsets: Some(vec!["all".into()]),
+                ..ServerOptions::default()
+            },
+            &files,
+        );
+        assert!(!all.contains("Only these toolsets"), "{all}");
     }
 
     #[test]
@@ -1040,14 +1033,17 @@ mod tests {
             },
             &FilePolicy::disabled(),
         );
-        assert!(read_only.contains("--allow-write"), "{read_only}");
+        assert!(
+            read_only.contains("HTTP config file of the server"),
+            "{read_only}"
+        );
         assert!(!read_only.contains("sourcecraft-mcp ui"), "{read_only}");
         for absent in [
             "secret exec",
             "secret write",
             "secret get",
             "auth login",
-            "--allow-path",
+            "sourcecraft-mcp ui",
             "value_file",
             "allowed directories",
             "CLI",
@@ -1063,8 +1059,7 @@ mod tests {
         assert!(local.contains("auth login --profile <profile>"), "{local}");
         assert!(!local.contains("HTTP mode"), "{local}");
         assert!(local.contains("sourcecraft-mcp ui"), "{local}");
-        assert!(!local.contains("--allow-write"), "{local}");
-        assert!(!local.contains("--allow-path"), "{local}");
+        assert!(!local.contains("config file"), "{local}");
     }
 
     #[test]
