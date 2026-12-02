@@ -23,6 +23,10 @@ BIN_NAME="sourcecraft-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.4.1 sourcecraft-mcp-v0.4.1-macos-universal.tar.gz 9d37e58db1fa3495614cba44f99f0efdb23dfdbdc295cfd8cc9ca73aa24fb5a4 https://github.com/filipov-dev/sourcecraft-mcp/releases/download/v0.4.1/sourcecraft-mcp-v0.4.1-macos-universal.tar.gz
+v0.4.1 sourcecraft-mcp-v0.4.1-linux-x86_64.tar.gz 481cb98e12de1886c6cd4d7d980f8337231506b6ba862df49b50d36a4ecedf9d https://github.com/filipov-dev/sourcecraft-mcp/releases/download/v0.4.1/sourcecraft-mcp-v0.4.1-linux-x86_64.tar.gz
+v0.4.1 sourcecraft-mcp-v0.4.1-linux-aarch64.tar.gz 7bac72c5779618bec3b6fc9339fd15cba575e004f67d6ce2e73a529b11c833dc https://github.com/filipov-dev/sourcecraft-mcp/releases/download/v0.4.1/sourcecraft-mcp-v0.4.1-linux-aarch64.tar.gz
+v0.4.1 SHA256SUMS - https://github.com/filipov-dev/sourcecraft-mcp/releases/download/v0.4.1/SHA256SUMS
 v0.4.0 sourcecraft-mcp-v0.4.0-macos-universal.tar.gz fbefb103573c5ac5d35b6bf3595aa064583b76108437fb78c2413a677f88ab9b https://github.com/filipov-dev/sourcecraft-mcp/releases/download/v0.4.0/sourcecraft-mcp-v0.4.0-macos-universal.tar.gz
 v0.4.0 sourcecraft-mcp-v0.4.0-linux-x86_64.tar.gz 729ddd95d37078fd1daa981a2bca4ec4e2eaefbaa6528a689fee7bc1be2365b9 https://github.com/filipov-dev/sourcecraft-mcp/releases/download/v0.4.0/sourcecraft-mcp-v0.4.0-linux-x86_64.tar.gz
 v0.4.0 sourcecraft-mcp-v0.4.0-linux-aarch64.tar.gz a7ac276071e0d8db2e251a17563be056e128b38daddc58dd0611b07f3dca7ea5 https://github.com/filipov-dev/sourcecraft-mcp/releases/download/v0.4.0/sourcecraft-mcp-v0.4.0-linux-aarch64.tar.gz
