@@ -33,8 +33,8 @@ sourcecraft-mcp connect codex
 3. Проверяет токен запросом `GET /user` и показывает, от имени какого пользователя будет работать сервер (`--skip-check` пропускает проверку). Адрес проверки — одобренный `base_url` профиля, иначе адрес по умолчанию ([подробнее](cli.md#connect)).
 4. Сохраняет токен в системное хранилище (сервис `dev.filipov.sourcecraft-mcp`, учётная запись — имя профиля), а профиль — в `~/.config/sourcecraft-mcp/profiles.toml` (в Windows — `%APPDATA%\sourcecraft-mcp\profiles.toml`). Настройки существующего профиля не меняет.
 5. Показывает, что изменится в конфигурации клиента, и после подтверждения регистрирует сервер с именем `sourcecraft`:
-   - **Claude Code** — через `claude mcp add --scope <область> sourcecraft -- <путь>/sourcecraft-mcp serve --profile <профиль>`. Если сервер `sourcecraft` уже есть в этой области, `connect` предложит заменить его; переменные окружения прежней записи при этом теряются.
-   - **Codex** — записью `[mcp_servers.sourcecraft]` в `$CODEX_HOME/config.toml` (по умолчанию `~/.codex/config.toml`). Остальные записи, комментарии и форматирование файла сохраняются. В своей записи `sourcecraft` меняются только `command` и `args`; если запись запускает что-то другое, `connect` заменяет её целиком.
+   - **Claude Code** — через `claude mcp add --scope <область> sourcecraft -- <путь>/sourcecraft-mcp serve --profile <профиль>`. Если сервер `sourcecraft` уже есть в этой области, `connect` предложит заменить его. Запись `sourcecraft-mcp` с той же командой остаётся как есть. Запись `sourcecraft-mcp` с переменными окружения `connect` не заменяет даже с `--yes`, чтобы не потерять их: он ничего не меняет и показывает, что сделать ([подробнее](cli.md#connect)).
+   - **Codex** — записью `[mcp_servers.sourcecraft]` в `$CODEX_HOME/config.toml` (по умолчанию `~/.codex/config.toml`). Остальные записи, комментарии и форматирование файла сохраняются. В своей записи `sourcecraft` меняются только `command` и `args`, остальные поля остаются; если запись запускает что-то другое, `connect` заменяет её целиком.
 
 После этого перезапустите клиент.
 

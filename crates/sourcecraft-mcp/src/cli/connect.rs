@@ -12,6 +12,7 @@ use anyhow::{Context, bail};
 use clap::Args;
 use mcp_kit::AccessLevel;
 use mcp_kit::approval;
+use mcp_kit::registrations::ConfigPaths;
 use sourcecraft_api::ApiToken;
 use sourcecraft_api::auth::{KEYRING_SERVICE, KeyringStore, TokenStore};
 
@@ -36,6 +37,11 @@ other settings in `sourcecraft-mcp ui`.
 
 The token is checked at the approved API address of the profile, or at the standard one. For \
 another server, connect with --skip-check, then set the address in `sourcecraft-mcp ui`.
+
+If the client already has a `sourcecraft` entry that runs sourcecraft-mcp, Codex gets the new \
+command and keeps the rest of the entry. Claude Code can only replace the whole entry, so connect \
+first reads the entry: if it already has this command, it stays as it is; if it sets environment \
+variables, connect changes nothing (even with --yes) and says what to do.
 
 When a new token is needed, the token creation page opens in the default browser; over SSH, \
 without a graphical session or with --no-browser only its link is printed.
@@ -72,7 +78,8 @@ impl ConnectArgs {
 }
 
 pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
-    let exe = std::env::current_exe().context("cannot determine the path of sourcecraft-mcp")?;
+    let exe = mcp_kit::exe::registration_path()
+        .context("cannot determine the path of sourcecraft-mcp")?;
     let codex_home = match args.client {
         ClientKind::Codex => codex::default_codex_home()?,
         ClientKind::ClaudeCode => PathBuf::new(),
@@ -95,6 +102,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         runner: &mut SystemRunner,
         ui: &mut TerminalUi,
         exe,
+        paths: ConfigPaths::discover(std::env::current_dir().ok().as_deref()),
         codex_home,
         browser: decide(args.no_browser, &BrowserEnv::current()),
     };
@@ -110,6 +118,8 @@ pub struct ConnectEnv<'a, V> {
     pub runner: &'a mut dyn CommandRunner,
     pub ui: &'a mut dyn Ui,
     pub exe: PathBuf,
+    /// Файлы, в которых ищется готовая запись Claude Code.
+    pub paths: ConfigPaths,
     pub codex_home: PathBuf,
     /// Открывать ли форму создания токена в браузере (решается в `run` по флагу и окружению).
     pub browser: BrowserDecision,
@@ -183,9 +193,15 @@ pub async fn connect<V: TokenVerifier>(
     let spec = ServerSpec::new(SERVER_NAME, &env.exe, profile)?;
 
     // Проверки клиента — до ввода токена, чтобы не просить токен зря.
-    match client {
-        ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
-        ClientKind::Codex => codex::ensure_scope(args.scope)?,
+    let up_to_date = match client {
+        ClientKind::ClaudeCode => claude::is_up_to_date(&env.paths, args.scope, &spec)?,
+        ClientKind::Codex => {
+            codex::ensure_scope(args.scope)?;
+            false
+        }
+    };
+    if client == ClientKind::ClaudeCode && !up_to_date {
+        claude::ensure_available(env.runner)?;
     }
     let mut settings = env.repo.settings(profile)?;
 
@@ -226,6 +242,10 @@ pub async fn connect<V: TokenVerifier>(
     ));
 
     let registered = match client {
+        ClientKind::ClaudeCode if up_to_date => {
+            env.ui.say("Claude Code config already up to date.");
+            true
+        }
         ClientKind::ClaudeCode => {
             claude::register(env.runner, env.ui, args.scope, &spec, args.yes)?
         }
@@ -259,6 +279,7 @@ mod tests {
     use sourcecraft_api::auth::MemoryStore;
 
     use super::*;
+    use crate::clients::TEST_EXE;
     use crate::clients::claude::testing::FakeRunner;
     use crate::profiles::ProfileSettings;
     use crate::ui::testing::ScriptedUi;
@@ -271,6 +292,7 @@ mod tests {
         verifier: FakeVerifier,
         runner: FakeRunner,
         ui: ScriptedUi,
+        paths: ConfigPaths,
         codex_home: PathBuf,
         browser: BrowserDecision,
     }
@@ -286,6 +308,11 @@ mod tests {
                 },
                 runner: FakeRunner::default(),
                 ui: ScriptedUi::default(),
+                paths: ConfigPaths {
+                    claude_json: Some(dir.path().join(".claude.json")),
+                    project_mcp_json: Some(dir.path().join(".mcp.json")),
+                    codex_config: None,
+                },
                 codex_home: dir.path().join("codex"),
                 browser: BrowserDecision::Skip(SkipReason::Flag),
                 _dir: dir,
@@ -299,12 +326,30 @@ mod tests {
                 verifier: (!args.skip_check).then_some(&self.verifier),
                 runner: &mut self.runner,
                 ui: &mut self.ui,
-                exe: PathBuf::from(crate::clients::TEST_EXE),
+                exe: PathBuf::from(TEST_EXE),
+                paths: self.paths.clone(),
                 codex_home: self.codex_home.clone(),
                 browser: self.browser,
             };
             connect(&mut env, args).await
         }
+
+        /// Записывает запись `sourcecraft` в конфигурацию Claude Code (`.claude.json` или
+        /// `.mcp.json`).
+        fn claude_entry(&self, scope: Scope, command: &str, env: serde_json::Value) {
+            let path = match scope {
+                Scope::User => &self.paths.claude_json,
+                Scope::Project => &self.paths.project_mcp_json,
+            };
+            let config = serde_json::json!({"mcpServers": {"sourcecraft": {
+                "command": command, "args": ["serve", "--profile", "claude-code"], "env": env
+            }}});
+            fs::write(path.as_ref().unwrap(), config.to_string()).unwrap();
+        }
+    }
+
+    fn claude_spec() -> ServerSpec {
+        ServerSpec::new(SERVER_NAME, TEST_EXE.as_ref(), "claude-code").unwrap()
     }
 
     fn args(client: ClientKind) -> ConnectArgs {
@@ -398,7 +443,7 @@ mod tests {
             format!(
                 "[mcp_servers.sourcecraft]\ncommand = {:?}\nargs = [\"serve\", \
                  \"--allow-write\"]\nstartup_timeout_sec = 30\n",
-                crate::clients::TEST_EXE
+                TEST_EXE
             ),
         )
         .unwrap();
@@ -532,13 +577,125 @@ mod tests {
                     Scope::Project,
                     &ServerSpec {
                         name: SERVER_NAME.into(),
-                        command: crate::clients::TEST_EXE.into(),
+                        command: TEST_EXE.into(),
                         args: vec!["serve".into(), "--profile".into(), "claude-code".into()],
                     }
                 )
             ]
         );
         assert!(fx.repo.get("claude-code").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn claude_entry_with_environment_is_not_replaced() {
+        for (scope, yes) in [
+            (Scope::User, false),
+            (Scope::User, true),
+            (Scope::Project, true),
+        ] {
+            let mut fx = Fixture::new();
+            let env = serde_json::json!({"HTTPS_PROXY": "s3cr3t", "RUST_LOG": "s3cr3t"});
+            fx.claude_entry(scope, "/old/sourcecraft-mcp", env);
+            fx.ui.tokens = ["good-token".to_owned()].into();
+            let mut args = args(ClientKind::ClaudeCode);
+            args.scope = scope;
+            args.yes = yes;
+            let err = format!("{:#}", fx.connect(&args).await.unwrap_err());
+            for expected in [
+                "`sourcecraft`",
+                "(HTTPS_PROXY, RUST_LOG)",
+                &format!("`{}`", claude_spec().display()),
+                &format!("`claude mcp remove --scope {} sourcecraft`", scope.as_str()),
+            ] {
+                assert!(err.contains(expected), "{expected}\n{err}");
+            }
+            assert!(!err.contains("s3cr3t"), "{err}");
+            // Ни токен, ни профиль, ни Claude Code не тронуты.
+            assert!(fx.runner.calls.is_empty());
+            assert!(fx.ui.output.is_empty() && fx.ui.questions.is_empty());
+            assert!(!fx.store.contains("claude-code").unwrap());
+            assert_eq!(fx.repo.get("claude-code").unwrap(), None);
+        }
+
+        // Переменные записи в другой области не мешают.
+        let mut fx = Fixture::new();
+        let env = serde_json::json!({"RUST_LOG": "info"});
+        fx.claude_entry(Scope::Project, "/old/sourcecraft-mcp", env);
+        fx.store
+            .set("claude-code", &ApiToken::new("good-token"))
+            .unwrap();
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        fx.connect(&args).await.unwrap();
+        assert_eq!(fx.runner.calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn claude_entry_with_the_same_command_stays() {
+        let mut fx = Fixture::new();
+        let env = serde_json::json!({"RUST_LOG": "info"});
+        fx.claude_entry(Scope::User, TEST_EXE, env);
+        fx.store
+            .set("claude-code", &ApiToken::new("good-token"))
+            .unwrap();
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        fx.connect(&args).await.unwrap();
+        assert!(fx.runner.calls.is_empty());
+        let text = fx.ui.text();
+        assert!(text.contains("already up to date"), "{text}");
+        assert!(fx.repo.get("claude-code").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn claude_entry_without_environment_is_replaced() {
+        let mut fx = Fixture::new();
+        fx.claude_entry(Scope::User, "/old/sourcecraft-mcp", serde_json::json!({}));
+        fx.store
+            .set("claude-code", &ApiToken::new("good-token"))
+            .unwrap();
+        fx.runner.results = [
+            claude::CommandOutput {
+                success: true,
+                ..Default::default()
+            },
+            claude::CommandOutput {
+                stderr: "MCP server sourcecraft already exists in user config".into(),
+                ..Default::default()
+            },
+        ]
+        .into();
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        fx.connect(&args).await.unwrap();
+        let spec = claude_spec();
+        assert_eq!(
+            fx.runner.calls[1..],
+            [
+                claude::add_args(Scope::User, &spec),
+                claude::remove_args(Scope::User, &spec),
+                claude::add_args(Scope::User, &spec),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_claude_config_stops_connect() {
+        let mut fx = Fixture::new();
+        fs::write(fx.paths.claude_json.as_ref().unwrap(), "{broken").unwrap();
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        let err = fx.connect(&args).await.unwrap_err().to_string();
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert!(fx.runner.calls.is_empty());
+
+        // Файл другой области не мешает.
+        fx.store
+            .set("claude-code", &ApiToken::new("good-token"))
+            .unwrap();
+        args.scope = Scope::Project;
+        fx.connect(&args).await.unwrap();
+        assert_eq!(fx.runner.calls.len(), 2);
     }
 
     #[tokio::test]

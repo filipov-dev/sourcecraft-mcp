@@ -7,11 +7,22 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use clap::ValueEnum;
-use mcp_kit::registrations::serve_args;
+use mcp_kit::registrations::{ServerIdentity, serve_args};
+
+use crate::profiles::DEFAULT_PROFILE;
 
 /// Имя бинарника без расширения: по нему `mcp-kit` узнаёт свои регистрации в клиентах и
 /// называет сервис одобренных прав в Keychain (`sourcecraft-mcp.access`).
 pub const EXE_STEM: &str = "sourcecraft-mcp";
+
+/// Как найти свои записи в конфигурации клиентов (`connect` и `ui`). `serve` профиль из
+/// окружения не читает (только `--profile`), поэтому имя переменной пустое и ни с чем не
+/// совпадает.
+pub const IDENTITY: ServerIdentity<'static> = ServerIdentity {
+    exe_stem: EXE_STEM,
+    default_profile: DEFAULT_PROFILE,
+    profile_env: "",
+};
 
 /// Абсолютный путь к бинарнику для тестов. В Windows путь без буквы диска не абсолютный,
 /// поэтому `/usr/local/bin/...` там не годится.
@@ -80,8 +91,8 @@ pub struct ServerSpec {
 }
 
 impl ServerSpec {
-    /// `exe` — абсолютный путь к бинарнику. Путь не канонизируется: при установке через
-    /// Homebrew symlink в `bin/` переживает обновление версии, а путь в `Cellar` — нет.
+    /// `exe` — абсолютный путь к бинарнику, который переживает обновление
+    /// ([`mcp_kit::exe::registration_path`]). Здесь он не меняется.
     pub fn new(name: &str, exe: &Path, profile: &str) -> anyhow::Result<Self> {
         if !exe.is_absolute() {
             bail!("executable path `{}` is not absolute", exe.display());

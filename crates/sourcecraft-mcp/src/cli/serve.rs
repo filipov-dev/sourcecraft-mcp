@@ -317,11 +317,13 @@ impl Setup {
             options.dynamic_toolsets = false;
         }
         // Профиль и путь к бинарнику попадают в примеры `sourcecraft-mcp secret …`
-        // в инструкциях: агент вызывает CLI с тем же профилем, что и сервер.
-        let executable = std::env::current_exe().ok();
+        // в инструкциях: агент вызывает CLI с тем же профилем, что и сервер. Путь работает и
+        // после обновления, а фильтры `jq` запускает та же версия бинарника, что и сервер.
         options.profile = Some(profile.to_owned());
-        options.executable = executable.as_ref().map(|path| path.display().to_string());
-        options.jq = jq_runner(executable.as_deref());
+        options.executable = mcp_kit::exe::registration_path()
+            .ok()
+            .map(|path| path.display().to_string());
+        options.jq = jq_runner(std::env::current_exe().ok().as_deref());
         // Только с одобренным разрешением и только здесь, в локальном stdio-сервере: агент
         // получает путь от записей хранилища этой машины к удалённому репозиторию.
         options.keychain_source = config

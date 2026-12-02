@@ -76,7 +76,9 @@ brew uninstall filipov-dev/tap/sourcecraft-mcp
 brew untap filipov-dev/tap
 ```
 
-На macOS `connect` записывает в конфигурацию клиента путь `…/bin/sourcecraft-mcp`, а не путь внутри `Cellar`, поэтому после `brew upgrade` клиенты запускают новую версию без повторного подключения. В Linux система сообщает программе путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать: повторите `connect` (или нажмите `f` на вкладке Clients в `sourcecraft-mcp ui`) либо один раз впишите в конфигурацию клиента путь, который печатает `command -v sourcecraft-mcp`.
+На macOS и Linux `connect` записывает в конфигурацию клиента ссылку Homebrew `…/bin/sourcecraft-mcp` (если её нет — `…/opt/sourcecraft-mcp/bin/sourcecraft-mcp`), а не путь внутри `Cellar` с номером версии. После `brew upgrade` клиенты запускают новую версию, подключать заново не нужно.
+
+Если в записи клиента уже есть путь внутри `Cellar` (так делали прежние версии в Linux), один раз повторите `connect` или нажмите `f` на вкладке 3 (Clients) в `sourcecraft-mcp ui`. Запись Claude Code с переменными окружения исправьте вручную: программа покажет, что в неё вписать.
 
 ## Готовый архив
 
@@ -142,7 +144,7 @@ sourcecraft-mcp --version
 
 Чтобы обновиться, замените `sourcecraft-mcp.exe` новым по тому же пути: конфигурацию клиентов трогать не нужно. Пока MCP-клиент держит сервер запущенным, файл занят — закройте клиент или сначала переименуйте старый файл (`Rename-Item sourcecraft-mcp.exe sourcecraft-mcp.old.exe`; переименовать запущенный файл Windows разрешает) и удалите его после перезапуска клиента.
 
-Настройки профилей лежат в `%APPDATA%\sourcecraft-mcp\profiles.toml`.
+Настройки профилей лежат в `%APPDATA%\sourcecraft-mcp\profiles.toml`, [пользовательские инструменты](tools.md#пользовательские-инструменты) — рядом, в `tools.toml`.
 
 ## Из исходников
 
@@ -169,6 +171,6 @@ cargo install --path crates/sourcecraft-mcp
 ## Удаление
 
 1. Отключите сервер в клиентах: `claude mcp remove --scope user sourcecraft`, запись `[mcp_servers.sourcecraft]` в `~/.codex/config.toml` или запись `sourcecraft` в конфигурации другого клиента.
-2. Удалите токены и настройки профилей: `sourcecraft-mcp auth logout --profile <профиль> --forget` для каждого профиля.
+2. Удалите токены, настройки профилей и одобрения прав на macOS: `sourcecraft-mcp auth logout --profile <профиль> --forget` для каждого профиля.
 3. Отзовите токены в SourceCraft: Home → Access → Personal access tokens.
 4. Удалите бинарник (`brew uninstall …` или файл из `PATH`) и, если осталась, папку `~/.config/sourcecraft-mcp` (в Windows — `%APPDATA%\sourcecraft-mcp`).

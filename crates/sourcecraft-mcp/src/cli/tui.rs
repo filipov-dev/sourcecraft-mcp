@@ -27,15 +27,9 @@ use sourcecraft_mcp_core::available_toolsets;
 
 use crate::cli::serve::{Caller, Setup, check_config};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
-use crate::clients::{EXE_STEM, Scope, ServerSpec, codex};
-use crate::profiles::{
-    BASE_URL, DEFAULT_PROFILE, KEYCHAIN_SOURCE, ProfileRepo, ProfileSettings, SECRET_VALUES,
-};
+use crate::clients::{EXE_STEM, IDENTITY, Scope, ServerSpec, codex};
+use crate::profiles::{BASE_URL, KEYCHAIN_SOURCE, ProfileRepo, ProfileSettings, SECRET_VALUES};
 use crate::ui::CaptureUi;
-
-/// Переменная окружения с профилем для [`ServerIdentity`]. `serve` профиль из окружения не
-/// читает (только `--profile`), поэтому имя заведомо не встречается в окружении записей.
-const SERVE_PROFILE_ENV: &str = "";
 
 /// Сколько организаций проверять на роли пользователя: на каждую — отдельный запрос.
 const MAX_ROLE_ORGS: usize = 5;
@@ -70,7 +64,7 @@ pub async fn run(_args: UiArgs) -> anyhow::Result<()> {
     let adapter = SourceCraftAdapter {
         repo: ProfileRepo::open_default()?,
         tokens: &KeyringStore,
-        exe: std::env::current_exe()
+        exe: mcp_kit::exe::registration_path()
             .map_err(|err| anyhow!("cannot determine the path of {EXE_STEM}: {err}"))?,
         codex_home: codex::default_codex_home().ok(),
     };
@@ -144,11 +138,7 @@ impl ServiceAdapter for SourceCraftAdapter<'_> {
     }
 
     fn identity(&self) -> ServerIdentity<'_> {
-        ServerIdentity {
-            exe_stem: EXE_STEM,
-            default_profile: DEFAULT_PROFILE,
-            profile_env: SERVE_PROFILE_ENV,
-        }
+        IDENTITY
     }
 
     fn load_profiles(&self) -> Result<Vec<ProfileView>, String> {
@@ -493,6 +483,7 @@ mod tests {
     use super::*;
     use crate::clients::claude::testing::FakeRunner;
     use crate::clients::{SERVER_NAME, TEST_EXE};
+    use crate::profiles::DEFAULT_PROFILE;
 
     fn adapter<'a>(dir: &Path, tokens: &'a MemoryStore) -> SourceCraftAdapter<'a> {
         SourceCraftAdapter {
