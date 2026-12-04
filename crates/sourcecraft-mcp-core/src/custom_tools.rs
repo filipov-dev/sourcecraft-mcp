@@ -217,7 +217,16 @@ impl CustomTool {
             None => None,
         };
 
-        let access = required_access(method, &sample).required;
+        let access = required_access(method, &sample)
+            .map_err(|unclear| {
+                fail(format!(
+                    "`path` matches no known API operation, and its segment `{}` contains \
+                     characters that the API server may strip or decode before routing; use \
+                     the exact path of the operation",
+                    unclear.segment.escape_debug()
+                ))
+            })?
+            .required;
         Ok(Self {
             name,
             description: def.description.trim().to_owned(),

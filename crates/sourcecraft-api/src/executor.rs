@@ -2,7 +2,7 @@
 //!
 //! Все сгенерированные инструменты и `api_request` работают через [`ApiClient::execute`].
 //! Это граница безопасности:
-//! - путь проверяется [`validate_relative_path`] и приклеивается к `base_url`, поэтому
+//! - путь проверяется [`validate_request_path`] и приклеивается к `base_url`, поэтому
 //!   запрос не уходит на другой хост;
 //! - заголовок `Authorization` формируется только здесь и помечен как чувствительный;
 //!   токен задаётся при создании клиента (stdio: из системного хранилища) или для каждого
@@ -20,7 +20,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{spec::HttpMethod, token::ApiToken};
 
-pub use crate::path::{render_path, validate_relative_path};
+pub use crate::path::{render_path, validate_relative_path, validate_request_path};
 
 /// Максимальный размер тела ошибки (не-2xx), который попадает в [`ApiError::Http`].
 pub const ERROR_BODY_LIMIT: usize = 4 * 1024;
@@ -284,7 +284,7 @@ impl ApiClient {
 
     /// Собирает URL: префикс пути из `base_url` + проверенный относительный путь + query.
     fn build_url(&self, path: &str, query: &[(String, String)]) -> Result<url::Url, ApiError> {
-        validate_relative_path(path)?;
+        validate_request_path(path)?;
 
         let mut url = self.config.base_url.clone();
         let prefix = url.path().trim_end_matches('/').to_string();

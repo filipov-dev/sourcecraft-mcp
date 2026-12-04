@@ -31,8 +31,40 @@ const MAX_DECODE_ROUNDS: usize = 3;
 /// - `%` всегда образует корректную тройку `%XX`;
 /// - нет пустых сегментов (`//`) кроме завершающего `/`;
 /// - ни один сегмент ни в исходном, ни в раскодированном виде не равен `.` или `..`,
-///   а раскодированный сегмент не содержит `.`/`..` между `/` или `\` и управляющих символов.
+///   а раскодированный сегмент не содержит `.`/`..` между `/` или `\` и управляющих символов;
+/// - нет `;` ни в исходном, ни в раскодированном виде (`%3B`, `%253B`): серверы на Java
+///   (Tomcat, Jetty, Spring) отрезают от сегмента всё после `;` (параметры сегмента), и
+///   `permissions;x=1` у них — тот же ресурс, что `permissions`, хотя сопоставление
+///   с операциями этого не видит.
+///
+/// Это проверка путей, которые пришли извне (аргумент `api_request`, ссылки постраничной
+/// выдачи). Пути из [`render_path`] проверяет [`validate_request_path`]: в значениях
+/// параметров `;` допустима и кодируется как `%3B`.
 pub fn validate_relative_path(path: &str) -> Result<(), ApiError> {
+    validate(path, Semicolons::Reject)
+}
+
+/// Как [`validate_relative_path`], но допускает закодированную `;` (`%3B`) в сегменте.
+///
+/// Так [`render_path`] передаёт `;` из значения параметра: Java-серверы отрезают параметры
+/// сегмента только по сырой `;`, а `%3B` для них — часть значения, и уровень доступа
+/// сгенерированного инструмента от пути не зависит. Сырая `;` отклоняется и здесь.
+/// Исполнитель проверяет так каждый запрос; путь от агента до него уже прошёл строгую
+/// [`validate_relative_path`].
+pub fn validate_request_path(path: &str) -> Result<(), ApiError> {
+    validate(path, Semicolons::AllowEncoded)
+}
+
+/// Как относиться к `;`, которая появляется после percent-раскодирования сегмента.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Semicolons {
+    /// Отклонять: путь пришёл извне, и `%3B` в нём может обойти проверку уровня доступа.
+    Reject,
+    /// Допускать: `%3B` получена кодированием значения параметра.
+    AllowEncoded,
+}
+
+fn validate(path: &str, semicolons: Semicolons) -> Result<(), ApiError> {
     let invalid = |reason: &str| {
         Err(ApiError::InvalidPath(format!(
             "{reason}: `{}`",
@@ -67,20 +99,22 @@ pub fn validate_relative_path(path: &str) -> Result<(), ApiError> {
             }
             return invalid("пустой сегмент пути");
         }
-        if !segment_is_safe(segment) {
-            return invalid("сегменты `.` и `..` запрещены, в том числе в закодированном виде");
+        if !segment_is_safe(segment, semicolons) {
+            return invalid(
+                "сегменты `.` и `..` и символ `;` запрещены, в том числе в закодированном виде",
+            );
         }
     }
     Ok(())
 }
 
 /// Подставляет параметры в шаблон пути вида `/repos/{org_slug}/{repo_slug}` или
-/// `/repos/id:{repo_id}` и проверяет результат через [`validate_relative_path`].
+/// `/repos/id:{repo_id}` и проверяет результат через [`validate_request_path`].
 ///
 /// Значение параметра кодируется как один сегмент пути: `a/b` превращается в `a%2Fb`,
 /// поэтому значение не может добавить сегменты или выйти из пути. Отсутствующий или
 /// пустой параметр даёт [`ApiError::MissingPathParam`]. Значения `.` и `..` отклоняются
-/// проверкой итогового пути.
+/// проверкой итогового пути ([`validate_request_path`]); `;` кодируется как `%3B`.
 pub fn render_path<F>(template: &str, mut lookup: F) -> Result<String, ApiError>
 where
     F: FnMut(&str) -> Option<String>,
@@ -116,11 +150,13 @@ where
         rest = &after[close + 1..];
     }
     out.push_str(rest);
-    validate_relative_path(&out)?;
+    validate_request_path(&out)?;
     Ok(out)
 }
 
-/// `pchar` из RFC 3986 плюс разделитель `/`; `%` проверяется отдельно.
+/// `pchar` из RFC 3986 без `;` плюс разделитель `/`; `%` проверяется отдельно.
+///
+/// `;` исключена: Java-серверы считают всё после неё параметрами сегмента и отрезают.
 fn is_allowed_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
@@ -137,7 +173,6 @@ fn is_allowed_char(c: char) -> bool {
                 | '*'
                 | '+'
                 | ','
-                | ';'
                 | '='
                 | ':'
                 | '@'
@@ -170,8 +205,10 @@ fn has_valid_percent_triplets(path: &str) -> bool {
 /// Закодированный `/` внутри значения (`a%2Fb`) допустим — так `render_path` передаёт
 /// значения со слешем. Но если сервер раскодирует `%2F` до маршрутизации, `..%2F..`
 /// превратится в обход каталога, поэтому раскодированный сегмент дополнительно делим
-/// по `/` и `\` и ищем `.`/`..`.
-fn segment_is_safe(segment: &str) -> bool {
+/// по `/` и `\` и ищем `.`/`..`. Раскодированная `;` отклоняется, если этого требует
+/// `semicolons`: сервер, который раскодирует путь до разбора параметров сегмента, отрежет
+/// хвост после неё.
+fn segment_is_safe(segment: &str, semicolons: Semicolons) -> bool {
     let mut current = segment.to_string();
     for _ in 0..=MAX_DECODE_ROUNDS {
         if current
@@ -181,6 +218,9 @@ fn segment_is_safe(segment: &str) -> bool {
             return false;
         }
         if current.chars().any(char::is_control) {
+            return false;
+        }
+        if semicolons == Semicolons::Reject && current.contains(';') {
             return false;
         }
         if !current.contains('%') {
@@ -351,6 +391,41 @@ mod tests {
                 "{template} должен отклоняться"
             );
         }
+    }
+
+    #[test]
+    fn rejects_semicolons_raw_and_encoded() {
+        // Java-серверы отрезают параметры сегмента после `;`: `roles;` для них — `roles`,
+        // а сопоставление с операциями видело бы неизвестный путь.
+        for path in [
+            "/orgs/o/roles;",
+            "/orgs/o/roles;x=1",
+            "/orgs/o;x=1/roles",
+            "/repos/o/r/secrets/K;",
+            "/orgs/o/roles%3B",
+            "/orgs/o/roles%3bx=1",
+            "/orgs/o/roles%253B",
+            "/orgs/o/roles%25253B",
+        ] {
+            assert!(
+                matches!(validate_relative_path(path), Err(ApiError::InvalidPath(_))),
+                "{path:?} должен отклоняться"
+            );
+        }
+        // Проверка исполнителя допускает только закодированную `;` из значений параметров.
+        assert!(validate_request_path("/orgs/o/roles;").is_err());
+        assert!(validate_request_path("/repos/o/r/branches/a%3Bb").is_ok());
+    }
+
+    #[test]
+    fn render_encodes_semicolons_in_values() {
+        let p = params(&[("org_slug", "o"), ("repo_slug", "r"), ("key", "a;b=1")]);
+        let rendered = render_path("/repos/{org_slug}/{repo_slug}/secrets/{key}", |n| {
+            p.get(n).cloned()
+        })
+        .unwrap();
+        assert_eq!(rendered, "/repos/o/r/secrets/a%3Bb%3D1");
+        assert!(validate_request_path(&rendered).is_ok());
     }
 
     #[test]

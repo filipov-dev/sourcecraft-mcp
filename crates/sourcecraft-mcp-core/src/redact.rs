@@ -123,25 +123,49 @@ impl Redactions {
 /// Относится ли путь запроса к секретам репозитория.
 ///
 /// Путь — относительный путь API (`/repos/acme/web/secrets/KEY`), допускаются query, шаблоны
-/// (`{org_slug}`) и percent-кодирование: сегменты раскодируются и сравниваются без учёта
-/// регистра, поэтому `%73ecrets` или `SECRETS` не обходят проверку.
+/// (`{org_slug}`) и percent-кодирование. Сегменты сравниваются в том виде, к которому их
+/// может привести сервер API ([`canonical_segments`]): раскодированными, без учёта регистра,
+/// без `;`-хвоста, пробелов и точек по краям и расширения, с раскодированным `/` как
+/// разделителем. Поэтому `%73ecrets`, `SECRETS`, `secrets;x`, `secrets%20`, `secrets.json`
+/// и `acme%2Fweb/secrets` не обходят проверку.
 pub fn is_secret_path(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let segments: Vec<String> = path
         .split('/')
-        .map(decode_segment)
+        .flat_map(canonical_segments)
         .filter(|segment| !segment.is_empty() && segment != ".")
         .collect();
     let seg = |index: usize| segments.get(index).map(String::as_str);
-    (0..segments.len()).any(|k| match seg(k) {
-        Some("repos") => {
-            let by_id = seg(k + 1).is_some_and(|repo| repo.starts_with("id:"))
-                && seg(k + 2) == Some("secrets");
-            by_id || seg(k + 3) == Some("secrets")
+    let named = |index: usize, name: &str| {
+        seg(index).is_some_and(|segment| {
+            segment == name
+                || segment
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, _extension)| stem == name)
+        })
+    };
+    (0..segments.len()).any(|k| {
+        if named(k, "repos") {
+            let by_id =
+                seg(k + 1).is_some_and(|repo| repo.starts_with("id:")) && named(k + 2, "secrets");
+            by_id || named(k + 3, "secrets")
+        } else {
+            named(k, "operations") && named(k + 1, "secrets")
         }
-        Some("operations") => seg(k + 1) == Some("secrets"),
-        _ => false,
     })
+}
+
+/// Сегмент пути в том виде, к которому его может привести сервер API: полностью
+/// раскодирован, разделён по раскодированным `/` и `\`, каждая часть обрезана по первой `;`,
+/// без пробелов по краям и точек в конце, в нижнем регистре.
+fn canonical_segments(segment: &str) -> Vec<String> {
+    decode_segment(segment)
+        .split(['/', '\\'])
+        .map(|part| {
+            let head = part.split(';').next().unwrap_or_default();
+            head.trim().trim_end_matches('.').trim_end().to_owned()
+        })
+        .collect()
 }
 
 fn decode_segment(segment: &str) -> String {
@@ -406,6 +430,16 @@ mod tests {
             "/repos/acme/web/SECRETS",
             "repos/acme/web/secrets",
             "/repos/acme/web/./secrets",
+            "/repos/acme/web/secrets;x=1",
+            "/repos/acme/web/secrets%3B",
+            "/repos/acme/web/secrets%20",
+            "/repos/acme/web/secrets.",
+            "/repos/acme/web/secrets.json",
+            "/repos/acme/web/secrets/KEY;",
+            "/repos/acme%2Fweb/secrets",
+            "/repos/acme/web%252Fsecrets",
+            "/repos/acme/web%5Csecrets",
+            "/operations/secrets.json/id:op-1",
         ] {
             assert!(is_secret_path(path), "{path}");
         }
